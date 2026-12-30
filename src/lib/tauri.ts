@@ -1,0 +1,104 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type {
+  AnycubicPrinterSummary,
+  AppSettings,
+  BootstrapSnapshot,
+  CloudDiagnosticReport,
+  PrePrintWarning,
+  PrintAssignment,
+  PrinterTelemetry,
+} from "../types";
+
+export const api = {
+  getBootstrapState: () => invoke<BootstrapSnapshot>("get_bootstrap_state"),
+  authSignIn: (email: string, password: string) =>
+    invoke<BootstrapSnapshot>("auth_sign_in", { email, password }),
+  authSignUp: (email: string, password: string) =>
+    invoke<BootstrapSnapshot | null>("auth_sign_up", { email, password }),
+  authSignOut: () => invoke<BootstrapSnapshot>("auth_sign_out"),
+
+  createGroup: (groupName: string, displayName: string, passphrase: string) =>
+    invoke<BootstrapSnapshot>("create_group", {
+      groupName,
+      displayName,
+      passphrase,
+    }),
+  joinGroup: (inviteCode: string, displayName: string, passphrase: string) =>
+    invoke<BootstrapSnapshot>("join_group", {
+      inviteCode,
+      displayName,
+      passphrase,
+    }),
+  unlockGroup: (groupId: string, passphrase: string) =>
+    invoke<BootstrapSnapshot>("unlock_group", { groupId, passphrase }),
+
+  syncNow: () => invoke<BootstrapSnapshot>("sync_now"),
+
+  createSpool: (args: {
+    name: string;
+    material: string;
+    colorHex: string;
+    initialTotalGrams: number;
+    aceSlot: number | null;
+    lowThresholdGrams: number;
+    myInitialGrams: number | null;
+  }) => invoke<BootstrapSnapshot>("create_spool", args),
+
+  updateSpool: (args: {
+    spoolId: string;
+    aceSlot: number | null;
+    lowThresholdGrams: number;
+    archived: boolean;
+  }) => invoke<BootstrapSnapshot>("update_spool", args),
+
+  adjustSpoolManual: (args: {
+    spoolId: string;
+    targetUserId: string;
+    gramsDeltaDeduct: number;
+    notes: string;
+  }) => invoke<BootstrapSnapshot>("adjust_spool_manual", args),
+
+  setPrintAssignment: (assignment: PrintAssignment) =>
+    invoke<BootstrapSnapshot>("set_print_assignment", { assignment }),
+  saveAnycubicCloudConfig: (args: {
+    rawToken: string | null;
+    selectedPrinterId: string | null;
+  }) => invoke<BootstrapSnapshot>("save_anycubic_cloud_config", args),
+  fetchCloudPrinters: () => invoke<AnycubicPrinterSummary[]>("fetch_cloud_printers"),
+  testAnycubicCloudConnection: () =>
+    invoke<CloudDiagnosticReport>("test_anycubic_cloud_connection"),
+  loadGcodeFile: (path: string) =>
+    invoke<BootstrapSnapshot>("load_gcode_file", { path }),
+
+  saveSettings: (newSettings: AppSettings) =>
+    invoke<BootstrapSnapshot>("save_settings", { newSettings }),
+  detectSlicerPath: () => invoke<string | null>("detect_slicer_path"),
+  launchSlicerNow: () => invoke<void>("launch_slicer_now"),
+  testKobraHandshake: () => invoke<string>("test_kobra_handshake"),
+  setMqttTrace: (enabled: boolean) => invoke<void>("set_mqtt_trace", { enabled }),
+  getMqttTrace: () => invoke<string[]>("get_mqtt_trace"),
+
+  mockStartSamplePrint: (useHeavyGcode: boolean) =>
+    invoke<BootstrapSnapshot>("mock_start_sample_print", { useHeavyGcode }),
+  mockStepLayers: (delta: number) => invoke<void>("mock_step_layers", { delta }),
+  mockPause: () => invoke<void>("mock_pause"),
+  mockResume: () => invoke<void>("mock_resume"),
+  mockComplete: () => invoke<void>("mock_complete"),
+  mockCancelNow: () => invoke<void>("mock_cancel_now"),
+  mockResetIdle: () => invoke<void>("mock_reset_idle"),
+};
+
+export function subscribeEvents(handlers: {
+  onStateUpdated: (snap: BootstrapSnapshot) => void;
+  onTelemetry: (t: PrinterTelemetry) => void;
+  onPreWarning: (warnings: PrePrintWarning[]) => void;
+  onFinalized: (msg: string) => void;
+}): Promise<UnlistenFn[]> {
+  return Promise.all([
+    listen<BootstrapSnapshot>("state:updated", (e) => handlers.onStateUpdated(e.payload)),
+    listen<PrinterTelemetry>("printer:telemetry", (e) => handlers.onTelemetry(e.payload)),
+    listen<PrePrintWarning[]>("print:pre-warning", (e) => handlers.onPreWarning(e.payload)),
+    listen<string>("print:finalized", (e) => handlers.onFinalized(e.payload)),
+  ]);
+}

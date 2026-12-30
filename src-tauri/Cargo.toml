@@ -1,0 +1,51 @@
+[package]
+name = "spoolsplit"
+version = "0.1.0"
+description = "Gestione bobine 3D condivise con crittografia E2E e telemetria Anycubic Kobra 3"
+authors = ["SpoolSplit"]
+edition = "2021"
+default-run = "spoolsplit"
+
+[lib]
+name = "spoolsplit_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "spoolsplit"
+path = "src/main.rs"
+
+[[bin]]
+name = "spoolsplit-hook"
+path = "src/bin/slicer_hook.rs"
+
+[[bin]]
+name = "spoolsplit-launcher"
+path = "src/bin/launcher.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-notification = "2"
+tauri-plugin-single-instance = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rumqttc = { version = "0.24", default-features = false, features = ["use-rustls"] }
+aes-gcm = "0.10"
+argon2 = "0.5"
+rand = "0.8"
+base64 = "0.22"
+zeroize = { version = "1", features = ["derive"] }
+keyring = { version = "3", features = ["windows-native"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+sysinfo = "0.33"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+dirs = "6"

@@ -1,0 +1,187 @@
+export type PrintAssignment = "self_user" | "partner_user" | "split5050";
+
+export type PrinterState =
+  | "disconnected"
+  | "idle"
+  | "printing"
+  | "paused"
+  | "completed"
+  | "cancelled";
+
+export interface AppSettings {
+  kobra_ip: string;
+  allow_self_signed_tls: boolean;
+  use_mock_printer: boolean;
+  slicer_path: string;
+  default_low_threshold_grams: number;
+  sync_lifecycle_with_slicer: boolean;
+  active_group_id: string | null;
+  supabase_url: string;
+  supabase_publishable_key: string;
+}
+
+export interface AnycubicPrinterSummary {
+  id: string;
+  name: string;
+  model: string;
+  online: boolean;
+  ace_slots: string[];
+}
+
+export interface CloudDiagnosticReport {
+  ok: boolean;
+  token_expired: boolean;
+  summary: string;
+  printers: AnycubicPrinterSummary[];
+  redacted_dump_json: string;
+}
+
+export interface ActivePrintClaim {
+  group_id: string;
+  cloud_project_id: string | null;
+  filename: string | null;
+  claimed_by_user_id: string;
+  split_mode: "owner" | "shared_50_50" | string;
+  updated_at: string;
+}
+
+export interface GroupRecord {
+  id: string;
+  name: string;
+  invite_code: string;
+  kdf_salt: string;
+  created_by: string;
+  created_at: string;
+  encrypted_anycubic_token: string | null;
+  anycubic_token_nonce: string | null;
+  anycubic_token_updated_at: string | null;
+  selected_printer_id: string | null;
+}
+
+export interface GroupMemberRecord {
+  group_id: string;
+  user_id: string;
+  display_name: string;
+  role: string;
+  joined_at: string;
+}
+
+export interface SpoolQuota {
+  id: string;
+  spool_id: string;
+  user_id: string;
+  display_name: string;
+  initial_grams: number;
+  remaining_grams: number;
+  updated_at: string;
+}
+
+export interface Spool {
+  id: string;
+  group_id: string;
+  name: string;
+  material: string;
+  color_hex: string;
+  initial_total_grams: number;
+  ace_slot: number | null;
+  low_threshold_grams: number;
+  archived: boolean;
+  updated_at: string;
+  quotas: SpoolQuota[];
+}
+
+export interface PrintLogPayload {
+  filename: string;
+  total_layers: number;
+  stopped_at_layer: number | null;
+  slot_breakdown_grams: Record<number, number>;
+  expected_grams: number;
+  actual_grams: number;
+  saved_grams: number;
+  assignment: PrintAssignment;
+  stop_reason: string;
+  notes: string;
+}
+
+export interface DecryptedLogEntry {
+  id: string;
+  spool_id: string;
+  spool_name: string;
+  user_id: string;
+  user_display_name: string;
+  status: "completed" | "cancelled" | "manual_adjustment" | string;
+  grams_deducted: number;
+  created_at: string;
+  payload: PrintLogPayload | null;
+  decrypt_error: string | null;
+}
+
+export interface PrinterTelemetry {
+  state: PrinterState;
+  filename: string | null;
+  cloud_project_id: string | null;
+  current_layer: number;
+  total_layers: number;
+  progress_pct: number;
+  active_slot: number;
+  estimated_grams: number;
+  nozzle_temp_c: number | null;
+  bed_temp_c: number | null;
+  printer_name: string;
+  is_mock: boolean;
+  token_expired: boolean;
+  last_error: string | null;
+  updated_at: string;
+}
+
+export interface GcodeFilamentMap {
+  filename: string;
+  total_layers: number;
+  slot_totals: Record<number, number>;
+  layers: Record<number, Record<number, number>>;
+  created_at: string;
+}
+
+export interface PrePrintWarning {
+  spool_id: string;
+  spool_name: string;
+  ace_slot: number;
+  required_grams: number;
+  remaining_grams: number;
+  shortfall_grams: number;
+  message: string;
+}
+
+export interface LowQuotaAlert {
+  spool_id: string;
+  spool_name: string;
+  remaining_grams: number;
+  threshold_grams: number;
+  message: string;
+}
+
+export interface BootstrapSnapshot {
+  settings: AppSettings;
+  session_email: string | null;
+  session_user_id: string | null;
+  groups: GroupRecord[];
+  active_group: GroupRecord | null;
+  group_members: GroupMemberRecord[];
+  is_unlocked: boolean;
+  anycubic_token_configured: boolean;
+  anycubic_token_updated_at: string | null;
+  anycubic_token_expired: boolean;
+  selected_printer_id: string | null;
+  cloud_printers: AnycubicPrinterSummary[];
+  active_print_claim: ActivePrintClaim | null;
+  spools: Spool[];
+  logs: DecryptedLogEntry[];
+  telemetry: PrinterTelemetry;
+  active_gcode_map: GcodeFilamentMap | null;
+  print_assignment: PrintAssignment;
+  pre_print_warnings: PrePrintWarning[];
+  low_quota_alerts: LowQuotaAlert[];
+  pending_sync_count: number;
+  pending_exit_after_print: boolean;
+  hook_command: string;
+}
