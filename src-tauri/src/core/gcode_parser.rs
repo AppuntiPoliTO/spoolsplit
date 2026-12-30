@@ -451,4 +451,25 @@ G1 X20 Y20 E500.0
         assert!(total > 2.5 && total < 3.5);
         assert!((l1 - total / 2.0).abs() < 1e-3);
     }
+
+    #[test]
+    fn handles_profile_change_starting_on_slot_t2_with_zero_unused_headers() {
+        let gcode = r#"
+; total layer number: 2
+; filament used [g] = 0, 0, 24.5, 0
+M83
+T2
+;LAYER_CHANGE
+G1 X10 Y10 E300.0
+;LAYER_CHANGE
+M82
+G92 E0
+G1 X20 Y20 E700.0
+"#;
+        let map = parse_gcode_reader(Cursor::new(gcode), "profile_t2.gcode".to_string()).unwrap();
+        assert_eq!(map.total_layers, 2);
+        assert_eq!(map.slot_totals.len(), 1);
+        assert!((map.slot_totals[&2] - 24.5).abs() < 1e-4);
+        assert!((map.grams_at_layer(1)[&2] - 7.35).abs() < 1e-3);
+    }
 }

@@ -1,5 +1,15 @@
 import { useState, type FormEvent } from "react";
-import { Copy, FileCode2, Plus, RefreshCw, X } from "lucide-react";
+import {
+  Copy,
+  Disc,
+  FileCode2,
+  Layers,
+  PackageOpen,
+  Plus,
+  Printer,
+  RefreshCw,
+  X,
+} from "lucide-react";
 import type { BootstrapSnapshot } from "../types";
 import { api } from "../lib/tauri";
 import { SpoolCard } from "../components/SpoolCard";
@@ -20,11 +30,22 @@ export function DashboardView({ snapshot, onUpdated }: DashboardViewProps) {
   const [gcodePath, setGcodePath] = useState("");
   const [showGcodeInput, setShowGcodeInput] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [syncingAce, setSyncingAce] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
 
   const myUserId = snapshot.session_user_id ?? "";
   const activeSpools = snapshot.spools.filter((s) => !s.archived);
+  const mountedSpools = activeSpools.filter((s) => s.ace_slot !== null);
+  const shelfSpools = activeSpools.filter((s) => s.ace_slot === null);
+
+  const printerName =
+    snapshot.active_group?.connected_printer_name ||
+    snapshot.telemetry.printer_name ||
+    "Anycubic Kobra 3";
+  const printerOnline =
+    snapshot.telemetry.printer_online ||
+    Boolean(snapshot.active_group?.connected_printer_online);
 
   const handleAddSpool = async (e: FormEvent) => {
     e.preventDefault();
@@ -52,6 +73,18 @@ export function DashboardView({ snapshot, onUpdated }: DashboardViewProps) {
     }
   };
 
+  const handleSyncAce = async () => {
+    setErr(null);
+    setSyncingAce(true);
+    try {
+      onUpdated(await api.syncAceProNow());
+    } catch (e) {
+      setErr(String(e));
+    } finally {
+      setSyncingAce(false);
+    }
+  };
+
   const handleLoadGcode = async (e: FormEvent) => {
     e.preventDefault();
     if (!gcodePath.trim()) return;
@@ -75,41 +108,69 @@ export function DashboardView({ snapshot, onUpdated }: DashboardViewProps) {
 
   return (
     <div className="space-y-3.5">
-      {/* Group & Invite Bar */}
+      {/* Connected Printer + ACE Pro + Invite Header */}
       {snapshot.active_group && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#262E3A] bg-[#14181E] px-3 py-2 text-xs">
-          <div className="flex items-center gap-2">
-            <span className="font-medium text-[#E6E9EF]">{snapshot.active_group.name}</span>
-            <span className="text-[#94A3B8]">
-              ({snapshot.group_members.map((m) => m.display_name).join(" & ")})
-            </span>
+        <div className="rounded-xl border border-[#262E3A] bg-[#14181E] p-3 space-y-2.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <Printer className="w-4 h-4 text-[#F97316] shrink-0" />
+              <span className="font-semibold text-[#E6E9EF] truncate">{printerName}</span>
+              <span
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium border ${
+                  printerOnline
+                    ? "bg-[#22C55E]/15 border-[#22C55E]/40 text-[#86EFAC]"
+                    : "bg-[#1B2129] border-[#262E3A] text-[#94A3B8]"
+                }`}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    printerOnline ? "bg-[#22C55E]" : "bg-[#64748B]"
+                  }`}
+                />
+                {printerOnline ? "Collegata" : "Offline"}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={syncingAce}
+                onClick={handleSyncAce}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#1B2129] hover:bg-[#242C37] border border-[#262E3A] text-[#E6E9EF] font-medium disabled:opacity-50 cursor-pointer"
+                title="Rileva filamenti montati nell'ACE Pro"
+              >
+                <RefreshCw className={`w-3 h-3 text-[#F97316] ${syncingAce ? "animate-spin" : ""}`} />
+                Sincronizza ACE
+              </button>
+              <button
+                type="button"
+                onClick={copyInvite}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#1B2129] hover:bg-[#242C37] border border-[#262E3A] font-mono text-[11px] text-[#CBD5E1] cursor-pointer"
+                title="Copia codice invito per il tuo amico"
+              >
+                <Copy className="w-3 h-3 text-[#38BDF8]" />
+                {copiedCode ? "Copiato!" : snapshot.active_group.invite_code}
+              </button>
+            </div>
           </div>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={copyInvite}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-[#1B2129] hover:bg-[#242C37] border border-[#262E3A] font-mono text-[11px] text-[#CBD5E1] cursor-pointer"
-              title="Copia codice invito per il tuo amico"
-            >
-              <Copy className="w-3 h-3 text-[#F97316]" />
-              {copiedCode ? "Copiato!" : `Invito: ${snapshot.active_group.invite_code}`}
-            </button>
-            <button
-              type="button"
-              onClick={async () => onUpdated(await api.syncNow())}
-              className="p-1.5 rounded-md bg-[#1B2129] hover:bg-[#242C37] border border-[#262E3A] text-[#CBD5E1] cursor-pointer"
-              title="Sincronizza ora con Supabase"
-            >
-              <RefreshCw className="w-3.5 h-3.5" />
-            </button>
+
+          <div className="flex items-center justify-between text-[11px] text-[#94A3B8]">
+            <span>
+              Gruppo: <strong className="text-[#CBD5E1]">{snapshot.active_group.name}</strong> (
+              {snapshot.group_members.map((m) => m.display_name).join(" & ")})
+            </span>
+            <span className="tabular-nums">
+              ACE Pro: {mountedSpools.length}/4 caricati · Scaffale: {shelfSpools.length}
+            </span>
           </div>
         </div>
       )}
 
       {/* Action toolbar */}
       <div className="flex items-center justify-between gap-2">
-        <h2 className="text-sm font-semibold text-[#E6E9EF]">
-          Bobine condivise ({activeSpools.length})
+        <h2 className="text-sm font-semibold text-[#E6E9EF] flex items-center gap-1.5">
+          <Layers className="w-4 h-4 text-[#F97316]" />
+          Unità ACE Pro (Slot 1–4)
         </h2>
         <div className="flex items-center gap-1.5">
           <button
@@ -118,7 +179,7 @@ export function DashboardView({ snapshot, onUpdated }: DashboardViewProps) {
             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#14181E] hover:bg-[#1B2129] border border-[#262E3A] text-xs font-medium text-[#CBD5E1] cursor-pointer"
           >
             <FileCode2 className="w-3.5 h-3.5 text-[#38BDF8]" />
-            Analizza G-code
+            G-code
           </button>
           <button
             type="button"
@@ -192,7 +253,7 @@ export function DashboardView({ snapshot, onUpdated }: DashboardViewProps) {
               />
             </label>
             <label className="space-y-1">
-              <span className="text-[#94A3B8]">Peso totale (g)</span>
+              <span className="text-[#94A3B8]">Totale (g)</span>
               <input
                 type="number"
                 min={50}
@@ -216,17 +277,17 @@ export function DashboardView({ snapshot, onUpdated }: DashboardViewProps) {
               />
             </label>
             <label className="space-y-1">
-              <span className="text-[#94A3B8]">ACE Pro</span>
+              <span className="text-[#94A3B8]">Posizione</span>
               <select
                 value={aceSlot}
                 onChange={(e) => setAceSlot(e.target.value)}
                 className="w-full rounded-lg bg-[#0D0F12] border border-[#262E3A] px-2 py-1.5 text-[#E6E9EF]"
               >
-                <option value="">Nessuno</option>
-                <option value="1">Slot 1</option>
-                <option value="2">Slot 2</option>
-                <option value="3">Slot 3</option>
-                <option value="4">Slot 4</option>
+                <option value="">In Scaffale</option>
+                <option value="1">ACE #1</option>
+                <option value="2">ACE #2</option>
+                <option value="3">ACE #3</option>
+                <option value="4">ACE #4</option>
               </select>
             </label>
           </div>
@@ -247,44 +308,126 @@ export function DashboardView({ snapshot, onUpdated }: DashboardViewProps) {
         </div>
       )}
 
-      {activeSpools.length === 0 ? (
-        <div className="rounded-xl border border-dashed border-[#262E3A] bg-[#14181E] p-6 text-center space-y-2">
-          <p className="text-sm font-medium text-[#E6E9EF]">Nessuna bobina registrata</p>
-          <p className="text-xs text-[#94A3B8]">
-            Crea la prima bobina da 1000g (500g / 500g) e assegnala allo Slot ACE Pro 1..4.
-          </p>
+      {/* 4 ACE Pro physical slots */}
+      <div className="space-y-2.5">
+        {[1, 2, 3, 4].map((slotNum) => {
+          const spool = mountedSpools.find((s) => s.ace_slot === slotNum);
+          if (spool) {
+            return (
+              <SpoolCard
+                key={spool.id}
+                spool={spool}
+                myUserId={myUserId}
+                onUpdateSlot={async (spoolId, slot, thr) => {
+                  onUpdated(
+                    await api.updateSpool({
+                      spoolId,
+                      aceSlot: slot,
+                      lowThresholdGrams: thr,
+                      archived: false,
+                    }),
+                  );
+                }}
+                onMountSlot={async (spoolId, slot) => {
+                  onUpdated(await api.mountSpoolToAce(spoolId, slot));
+                }}
+                onArchive={async (spoolId, archived) => {
+                  onUpdated(await api.archiveSpool(spoolId, archived));
+                }}
+                onManualAdjust={async (spoolId, targetUserId, gramsDeltaDeduct, notes) => {
+                  onUpdated(
+                    await api.adjustSpoolManual({
+                      spoolId,
+                      targetUserId,
+                      gramsDeltaDeduct,
+                      notes,
+                    }),
+                  );
+                }}
+              />
+            );
+          }
+
+          return (
+            <div
+              key={`empty-slot-${slotNum}`}
+              className="rounded-xl border border-dashed border-[#262E3A] bg-[#14181E] px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs"
+            >
+              <div className="flex items-center gap-2 text-[#94A3B8]">
+                <Disc className="w-4 h-4 text-[#64748B]" />
+                <span>
+                  <strong className="text-[#CBD5E1]">ACE #{slotNum}</strong> · Slot vuoto
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setAceSlot(String(slotNum));
+                  setShowAdd(true);
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#1B2129] hover:bg-[#242C37] border border-[#262E3A] text-[#CBD5E1] cursor-pointer"
+              >
+                <Plus className="w-3 h-3 text-[#F97316]" /> Aggiungi qui
+              </button>
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Shelf / Memory section for removed spools with remaining filament */}
+      <section className="space-y-2.5 pt-2 border-t border-[#262E3A]/80">
+        <div className="flex items-center justify-between">
+          <h2 className="text-sm font-semibold text-[#E6E9EF] flex items-center gap-1.5">
+            <PackageOpen className="w-4 h-4 text-[#38BDF8]" />
+            In Scaffale · Memoria ({shelfSpools.length})
+          </h2>
+          <span className="text-[11px] text-[#94A3B8]">
+            Bobine tolte con filamento residuo
+          </span>
         </div>
-      ) : (
-        <div className="space-y-2.5">
-          {activeSpools.map((spool) => (
-            <SpoolCard
-              key={spool.id}
-              spool={spool}
-              myUserId={myUserId}
-              onUpdateSlot={async (spoolId, slot, thr) => {
-                onUpdated(
-                  await api.updateSpool({
-                    spoolId,
-                    aceSlot: slot,
-                    lowThresholdGrams: thr,
-                    archived: false,
-                  }),
-                );
-              }}
-              onManualAdjust={async (spoolId, targetUserId, gramsDeltaDeduct, notes) => {
-                onUpdated(
-                  await api.adjustSpoolManual({
-                    spoolId,
-                    targetUserId,
-                    gramsDeltaDeduct,
-                    notes,
-                  }),
-                );
-              }}
-            />
-          ))}
-        </div>
-      )}
+
+        {shelfSpools.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-[#262E3A] bg-[#14181E] p-4 text-center text-xs text-[#94A3B8]">
+            Quando togli una bobina dall&apos;ACE Pro con filamento rimasto, comparirà qui con le sue quote intatte.
+          </div>
+        ) : (
+          <div className="space-y-2.5">
+            {shelfSpools.map((spool) => (
+              <SpoolCard
+                key={spool.id}
+                spool={spool}
+                myUserId={myUserId}
+                onUpdateSlot={async (spoolId, slot, thr) => {
+                  onUpdated(
+                    await api.updateSpool({
+                      spoolId,
+                      aceSlot: slot,
+                      lowThresholdGrams: thr,
+                      archived: false,
+                    }),
+                  );
+                }}
+                onMountSlot={async (spoolId, slot) => {
+                  onUpdated(await api.mountSpoolToAce(spoolId, slot));
+                }}
+                onArchive={async (spoolId, archived) => {
+                  onUpdated(await api.archiveSpool(spoolId, archived));
+                }}
+                onManualAdjust={async (spoolId, targetUserId, gramsDeltaDeduct, notes) => {
+                  onUpdated(
+                    await api.adjustSpoolManual({
+                      spoolId,
+                      targetUserId,
+                      gramsDeltaDeduct,
+                      notes,
+                    }),
+                  );
+                }}
+              />
+            ))}
+          </div>
+        )}
+      </section>
     </div>
   );
 }

@@ -1,5 +1,11 @@
-import { useEffect, useRef } from "react";
-import { AlertCircle, SlidersHorizontal } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import {
+  AlertCircle,
+  Archive,
+  ArrowUpFromLine,
+  PackageOpen,
+  SlidersHorizontal,
+} from "lucide-react";
 import { animate } from "animejs";
 import type { GroupMember, SpoolRow } from "../types";
 import { animateBarWidth, prefersReducedMotion } from "../lib/motion";
@@ -9,12 +15,25 @@ interface SpoolCardProps {
   members: GroupMember[];
   myUserId: string;
   onQuickAdjust: (spool: SpoolRow) => void;
+  onMoveSlot: (spoolId: string, newAceSlot: number | null) => Promise<void>;
+  onArchive: (spoolId: string) => Promise<void>;
 }
 
-export function SpoolCard({ spool, members, myUserId, onQuickAdjust }: SpoolCardProps) {
+export function SpoolCard({
+  spool,
+  members,
+  myUserId,
+  onQuickAdjust,
+  onMoveSlot,
+  onArchive,
+}: SpoolCardProps) {
   const myBarRef = useRef<HTMLDivElement>(null);
   const partnerBarRef = useRef<HTMLDivElement>(null);
   const pulseRef = useRef<HTMLSpanElement>(null);
+  const [mountTarget, setMountTarget] = useState<string>(
+    String(spool.last_ace_slot ?? 1),
+  );
+  const [busy, setBusy] = useState(false);
 
   const myQuota = spool.spool_quotas.find((q) => q.user_id === myUserId);
   const partnerQuota = spool.spool_quotas.find((q) => q.user_id !== myUserId);
@@ -87,11 +106,15 @@ export function SpoolCard({ spool, members, myUserId, onQuickAdjust }: SpoolCard
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
-          {spool.ace_slot !== null && (
-            <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-[#14181E] border border-[#262E3A] text-[#CBD5E1] tabular-nums">
+          {spool.ace_slot !== null ? (
+            <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-[#F97316]/15 border border-[#F97316]/40 text-[#F97316] tabular-nums">
               ACE #{spool.ace_slot}
             </span>
-          )}
+          ) : spool.last_ace_slot ? (
+            <span className="px-2 py-0.5 rounded-full text-[11px] bg-[#14181E] border border-[#262E3A] text-[#94A3B8] tabular-nums">
+              Era in ACE #{spool.last_ace_slot}
+            </span>
+          ) : null}
           <button
             type="button"
             onClick={() => onQuickAdjust(spool)}
@@ -182,6 +205,74 @@ export function SpoolCard({ spool, members, myUserId, onQuickAdjust }: SpoolCard
             Metà bobina riservata al tuo amico.
           </p>
         )}
+      </div>
+
+      {/* Quick 1-tap Shelf / ACE mount / Archive controls */}
+      <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#262E3A]/60 text-xs">
+        {spool.ace_slot !== null ? (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={async () => {
+              setBusy(true);
+              try {
+                await onMoveSlot(spool.id, null);
+              } finally {
+                setBusy(false);
+              }
+            }}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-[#14181E] hover:bg-[#242C37] border border-[#262E3A] text-[#CBD5E1] disabled:opacity-50 cursor-pointer"
+          >
+            <PackageOpen className="w-3.5 h-3.5 text-[#38BDF8]" />
+            Togli → Scaffale
+          </button>
+        ) : (
+          <div className="flex items-center gap-1.5">
+            <select
+              value={mountTarget}
+              onChange={(e) => setMountTarget(e.target.value)}
+              className="rounded-xl bg-[#0D0F12] border border-[#262E3A] px-2 py-1.5 text-xs text-[#E6E9EF]"
+            >
+              <option value="1">ACE #1</option>
+              <option value="2">ACE #2</option>
+              <option value="3">ACE #3</option>
+              <option value="4">ACE #4</option>
+            </select>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={async () => {
+                setBusy(true);
+                try {
+                  await onMoveSlot(spool.id, Number(mountTarget));
+                } finally {
+                  setBusy(false);
+                }
+              }}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-[#F97316] hover:bg-[#EA580C] text-[#0D0F12] font-semibold disabled:opacity-50 cursor-pointer"
+            >
+              <ArrowUpFromLine className="w-3.5 h-3.5" />
+              Rimonta
+            </button>
+          </div>
+        )}
+
+        <button
+          type="button"
+          disabled={busy}
+          onClick={async () => {
+            setBusy(true);
+            try {
+              await onArchive(spool.id);
+            } finally {
+              setBusy(false);
+            }
+          }}
+          className="inline-flex items-center gap-1 px-2 py-1.5 rounded-xl text-[#94A3B8] hover:text-[#FCA5A5] hover:bg-[#EF4444]/10 cursor-pointer"
+        >
+          <Archive className="w-3.5 h-3.5" />
+          Archivia
+        </button>
       </div>
     </article>
   );

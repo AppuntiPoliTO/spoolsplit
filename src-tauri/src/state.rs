@@ -2,14 +2,14 @@ use crate::core::crypto::{AnycubicTokenSecret, CredentialStore, GroupCipher};
 use crate::core::gcode_parser::GcodeFilamentMap;
 use crate::core::spool_engine::{
     check_low_quota_alerts, compute_usage_deductions, default_split_quotas, evaluate_pre_print,
-    LowQuotaAlert, PrePrintWarning, PrintAssignment, PrintLogPayload, PrintLogStatus, Spool,
-    DEFAULT_LOW_THRESHOLD_GRAMS,
+    reconcile_ace_slots, AceSyncAction, LowQuotaAlert, PrePrintWarning, PrintAssignment,
+    PrintLogPayload, PrintLogStatus, Spool, DEFAULT_ACE_SPOOL_GRAMS, DEFAULT_LOW_THRESHOLD_GRAMS,
 };
 use crate::lifecycle::ipc_server::data_dir;
 use crate::lifecycle::slicer_watcher::{discover_slicer_path, notify_smart_exit_ready};
 use crate::lifecycle::tray::update_tray_tooltip;
 use crate::printer::anycubic_cloud::{
-    AnycubicCloudClient, AnycubicPrinterSummary, TokenRefreshCallback,
+    AceSlotReading, AnycubicCloudClient, AnycubicPrinterSummary, TokenRefreshCallback,
 };
 use crate::printer::mock::{MockController, MockPrinterClient};
 use crate::printer::{PrinterClient, PrinterState, PrinterTelemetry};
@@ -133,6 +133,7 @@ pub struct AppState {
     pub recorded_job_signature: RwLock<Option<String>>,
     pub app_handle_slot: RwLock<Option<AppHandle>>,
     pub last_live_telemetry_push: RwLock<Option<(std::time::Instant, PrinterState)>>,
+    pub last_ace_snapshot: RwLock<Option<(String, bool, Vec<AceSlotReading>)>>,
 }
 
 impl AppState {
@@ -185,6 +186,7 @@ impl AppState {
             recorded_job_signature: RwLock::new(None),
             app_handle_slot: RwLock::new(None),
             last_live_telemetry_push: RwLock::new(None),
+            last_ace_snapshot: RwLock::new(None),
         })
     }
 
@@ -694,6 +696,7 @@ impl AppState {
         let _ = app.emit("printer:telemetry", curr);
 
         self.maybe_push_live_telemetry_to_supabase(curr).await;
+        self.maybe_reconcile_ace_from_telemetry(app, curr).await;
 
         if curr.state == PrinterState::Printing && !prev.state.is_active_job() {
             *self.recorded_job_signature.write().await = None;
@@ -810,6 +813,121 @@ impl AppState {
                 Some((std::time::Instant::now(), curr.state));
             *self.active_print_claim.write().await = Some(claim);
         }
+    }
+
+    pub async fn maybe_reconcile_ace_from_telemetry(&self, app: &AppHandle, curr: &PrinterTelemetry) {
+        if curr.is_mock || curr.token_expired {
+            return;
+        }
+        let Some(group) = self.active_group.read().await.clone() else {
+            return;
+        };
+        if self.session.read().await.is_none() {
+            return;
+        }
+        let signature = (
+            curr.printer_name.clone(),
+            curr.printer_online,
+            curr.ace_slots.clone(),
+        );
+        {
+            let guard = self.last_ace_snapshot.read().await;
+            if guard.as_ref() == Some(&signature) {
+                return;
+            }
+        }
+        *self.last_ace_snapshot.write().await = Some(signature);
+
+        if let Err(err) = self
+            .apply_ace_and_printer_sync(
+                &group.id,
+                &curr.printer_name,
+                curr.printer_online,
+                &curr.ace_slots,
+            )
+            .await
+        {
+            warn!("Sincronizzazione automatica ACE Pro rimandata: {err}");
+        } else {
+            let snap = self.snapshot().await;
+            let _ = app.emit("state:updated", &snap);
+        }
+    }
+
+    pub async fn apply_ace_and_printer_sync(
+        &self,
+        group_id: &Uuid,
+        printer_name: &str,
+        printer_online: bool,
+        ace_slots: &[AceSlotReading],
+    ) -> Result<()> {
+        let supa = self.supabase.read().await.clone();
+        if let Ok(updated_group) = supa
+            .update_group_printer_status(*group_id, Some(printer_name), printer_online, ace_slots)
+            .await
+        {
+            *self.active_group.write().await = Some(updated_group);
+        }
+
+        if ace_slots.is_empty() {
+            return Ok(());
+        }
+
+        let Some(sess) = self.session.read().await.clone() else {
+            return Ok(());
+        };
+        let members = self.group_members.read().await.clone();
+        let existing_spools = self.spools.read().await.clone();
+        let low_thr = self.settings.read().await.default_low_threshold_grams;
+
+        let actions = reconcile_ace_slots(ace_slots, &existing_spools);
+        if actions.is_empty() {
+            return Ok(());
+        }
+
+        for action in actions {
+            match action {
+                AceSyncAction::MoveToShelf { spool_id } => {
+                    supa.move_spool_slot(spool_id, None).await?;
+                }
+                AceSyncAction::MountFromShelf {
+                    spool_id,
+                    slot_index,
+                } => {
+                    supa.move_spool_slot(spool_id, Some(slot_index)).await?;
+                }
+                AceSyncAction::CreateNewOnSlot {
+                    slot_index,
+                    name,
+                    material,
+                    color_hex,
+                    sku,
+                } => {
+                    let quotas = default_quotas_for_group(
+                        DEFAULT_ACE_SPOOL_GRAMS,
+                        sess.user_id,
+                        &members,
+                    );
+                    supa.create_spool_with_quotas(
+                        *group_id,
+                        &name,
+                        &material,
+                        &color_hex,
+                        DEFAULT_ACE_SPOOL_GRAMS,
+                        Some(slot_index),
+                        low_thr,
+                        quotas,
+                        sku.as_deref(),
+                        "ace_auto",
+                    )
+                    .await?;
+                }
+            }
+        }
+
+        self.sync_from_remote(*group_id).await?;
+        let _ = self.recompute_pre_print_warnings().await;
+        Ok(())
     }
 
     async fn record_finished_print(&self, app: &AppHandle, curr: &PrinterTelemetry) -> Result<()> {

@@ -2,6 +2,7 @@ pub mod anycubic_cloud;
 pub mod kobra_lan;
 pub mod mock;
 
+use self::anycubic_cloud::AceSlotReading;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -40,6 +41,10 @@ pub struct PrinterTelemetry {
     pub nozzle_temp_c: Option<f64>,
     pub bed_temp_c: Option<f64>,
     pub printer_name: String,
+    #[serde(default)]
+    pub printer_online: bool,
+    #[serde(default)]
+    pub ace_slots: Vec<AceSlotReading>,
     pub is_mock: bool,
     #[serde(default)]
     pub token_expired: bool,
@@ -61,6 +66,8 @@ impl Default for PrinterTelemetry {
             nozzle_temp_c: None,
             bed_temp_c: None,
             printer_name: "Anycubic Kobra 3".to_string(),
+            printer_online: false,
+            ace_slots: Vec::new(),
             is_mock: false,
             token_expired: false,
             last_error: None,

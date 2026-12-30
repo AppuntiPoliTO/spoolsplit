@@ -1,8 +1,20 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type FormEvent } from "react";
 import type { Session } from "@supabase/supabase-js";
-import { Disc, History, LogOut, Plus, Radio, RefreshCw } from "lucide-react";
+import {
+  Disc,
+  History,
+  Layers,
+  LogOut,
+  PackageOpen,
+  Plus,
+  Printer,
+  Radio,
+  RefreshCw,
+  UserPlus,
+  Users,
+} from "lucide-react";
 import { supabase } from "./lib/supabase";
-import { deriveGroupKey } from "./lib/crypto";
+import { bytesToBase64, deriveGroupKey } from "./lib/crypto";
 import type {
   ActivePrintClaim,
   EncryptedPrintLogRow,
@@ -41,6 +53,16 @@ export function App() {
   const [modalOpen, setModalOpen] = useState(false);
   const [modalTab, setModalTab] = useState<"new_spool" | "adjust">("new_spool");
   const [modalSpool, setModalSpool] = useState<SpoolRow | null>(null);
+  const [modalAceSlot, setModalAceSlot] = useState<number | null>(null);
+
+  // Mobile onboarding state (Create or Join group when groups.length === 0)
+  const [onboardMode, setOnboardMode] = useState<"create" | "join">("create");
+  const [groupNameInput, setGroupNameInput] = useState("Kobra 3 Condivisa");
+  const [displayNameInput, setDisplayNameInput] = useState("");
+  const [inviteCodeInput, setInviteCodeInput] = useState("");
+  const [onboardPassphrase, setOnboardPassphrase] = useState("");
+  const [onboardBusy, setOnboardBusy] = useState(false);
+  const [onboardErr, setOnboardErr] = useState<string | null>(null);
 
   useEffect(() => {
     supabase.auth.getSession().then(({ data }) => {
@@ -59,7 +81,14 @@ export function App() {
   }, []);
 
   const loadGroupData = useCallback(async (groupId: string) => {
-    const [membersRes, spoolsRes, claimRes, logsRes] = await Promise.all([
+    const [grpRes, membersRes, spoolsRes, claimRes, logsRes] = await Promise.all([
+      supabase
+        .from("groups")
+        .select(
+          "id,name,invite_code,kdf_salt,created_by,created_at,connected_printer_name,connected_printer_online,ace_slots_snapshot",
+        )
+        .eq("id", groupId)
+        .maybeSingle(),
       supabase
         .from("group_members")
         .select("group_id,user_id,display_name,role,joined_at")
@@ -67,7 +96,7 @@ export function App() {
       supabase
         .from("spools")
         .select(
-          "id,group_id,name,material,color_hex,initial_total_grams,ace_slot,low_threshold_grams,archived,updated_at,spool_quotas(id,group_id,spool_id,user_id,initial_grams,remaining_grams,updated_at)",
+          "id,group_id,name,material,color_hex,initial_total_grams,ace_slot,last_ace_slot,ace_sku,source,low_threshold_grams,archived,updated_at,spool_quotas(id,group_id,spool_id,user_id,initial_grams,remaining_grams,updated_at)",
         )
         .eq("group_id", groupId)
         .order("updated_at", { ascending: false }),
@@ -88,6 +117,7 @@ export function App() {
         .limit(100),
     ]);
 
+    if (grpRes.data) setActiveGroup(grpRes.data as GroupRecord);
     if (membersRes.data) setMembers(membersRes.data as GroupMember[]);
     if (spoolsRes.data) setSpools(spoolsRes.data as SpoolRow[]);
     if (claimRes.data !== undefined) setClaim(claimRes.data as ActivePrintClaim | null);
@@ -100,7 +130,9 @@ export function App() {
     try {
       const { data: grpList } = await supabase
         .from("groups")
-        .select("id,name,invite_code,kdf_salt,created_by,created_at")
+        .select(
+          "id,name,invite_code,kdf_salt,created_by,created_at,connected_printer_name,connected_printer_online,ace_slots_snapshot",
+        )
         .order("created_at", { ascending: true });
 
       const list = (grpList ?? []) as GroupRecord[];
@@ -130,13 +162,22 @@ export function App() {
     }
   }, [session]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Supabase Realtime subscription on spools, spool_quotas, active_print_claim, encrypted_print_logs
+  // Supabase Realtime subscription on groups, spools, spool_quotas, active_print_claim, encrypted_print_logs
   useEffect(() => {
     if (!session || !activeGroup) return;
 
     const gid = activeGroup.id;
     const channel = supabase
       .channel(`spoolsplit-live-${gid}`)
+      .on(
+        "postgres_changes",
+        { event: "UPDATE", schema: "public", table: "groups", filter: `id=eq.${gid}` },
+        (payload) => {
+          if (payload.new && typeof payload.new === "object") {
+            setActiveGroup(payload.new as GroupRecord);
+          }
+        },
+      )
       .on(
         "postgres_changes",
         { event: "*", schema: "public", table: "spools", filter: `group_id=eq.${gid}` },
@@ -171,7 +212,46 @@ export function App() {
       setRealtimeConnected(false);
       supabase.removeChannel(channel);
     };
-  }, [session, activeGroup, loadGroupData]);
+  }, [session, activeGroup?.id, loadGroupData]);
+
+  const handleGroupOnboard = async (e: FormEvent) => {
+    e.preventDefault();
+    setOnboardErr(null);
+    setOnboardBusy(true);
+    try {
+      if (onboardMode === "create") {
+        const saltBytes = new Uint8Array(16);
+        crypto.getRandomValues(saltBytes);
+        const kdfSalt = bytesToBase64(saltBytes);
+        const { data: grp, error } = await supabase.rpc("create_group_with_owner", {
+          p_name: groupNameInput.trim(),
+          p_kdf_salt: kdfSalt,
+          p_display_name: displayNameInput.trim(),
+        });
+        if (error) throw new Error(error.message);
+        const created = grp as GroupRecord;
+        const key = await deriveGroupKey(onboardPassphrase, created.kdf_salt);
+        setGroupKey(key);
+        sessionStorage.setItem(`${SESSION_PASS_KEY}${created.id}`, onboardPassphrase);
+      } else {
+        const { data: grp, error } = await supabase.rpc("join_group_by_invite", {
+          p_invite_code: inviteCodeInput.trim().toUpperCase(),
+          p_display_name: displayNameInput.trim(),
+        });
+        if (error) throw new Error(error.message);
+        const joined = grp as GroupRecord;
+        const key = await deriveGroupKey(onboardPassphrase, joined.kdf_salt);
+        setGroupKey(key);
+        sessionStorage.setItem(`${SESSION_PASS_KEY}${joined.id}`, onboardPassphrase);
+      }
+      setOnboardPassphrase("");
+      await loadGroupsAndRestore();
+    } catch (err) {
+      setOnboardErr(String(err));
+    } finally {
+      setOnboardBusy(false);
+    }
+  };
 
   if (!authReady) {
     return (
@@ -193,6 +273,8 @@ export function App() {
   const partnerName =
     members.find((m) => m.user_id !== myUserId)?.display_name ?? "Amico";
   const activeSpools = spools.filter((s) => !s.archived);
+  const mountedSpools = activeSpools.filter((s) => s.ace_slot !== null);
+  const shelfSpools = activeSpools.filter((s) => s.ace_slot === null);
 
   const handleUpdateClaim = async (assignment: PrintAssignment) => {
     if (!activeGroup) return;
@@ -210,6 +292,24 @@ export function App() {
     if (!error && data) {
       setClaim(data as ActivePrintClaim);
     }
+  };
+
+  const handleMoveSlot = async (spoolId: string, newAceSlot: number | null) => {
+    if (!activeGroup) return;
+    await supabase.rpc("move_spool_slot", {
+      p_spool_id: spoolId,
+      p_new_ace_slot: newAceSlot,
+    });
+    await loadGroupData(activeGroup.id);
+  };
+
+  const handleArchiveSpool = async (spoolId: string) => {
+    if (!activeGroup) return;
+    await supabase
+      .from("spools")
+      .update({ archived: true, ace_slot: null })
+      .eq("id", spoolId);
+    await loadGroupData(activeGroup.id);
   };
 
   const handleUnlockKey = (key: CryptoKey, rememberInSession: boolean, passphrase: string) => {
@@ -286,6 +386,7 @@ export function App() {
                 onClick={() => {
                   setModalTab("new_spool");
                   setModalSpool(null);
+                  setModalAceSlot(1);
                   setModalOpen(true);
                 }}
                 className="hidden sm:inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-[#F97316] hover:bg-[#EA580C] text-xs font-semibold text-[#0D0F12] cursor-pointer"
@@ -296,7 +397,9 @@ export function App() {
 
             <button
               type="button"
-              onClick={() => activeGroup && loadGroupData(activeGroup.id)}
+              onClick={() =>
+                activeGroup ? loadGroupData(activeGroup.id) : loadGroupsAndRestore()
+              }
               className="p-2 rounded-xl bg-[#14181E] hover:bg-[#1B2129] border border-[#262E3A] text-[#CBD5E1] cursor-pointer"
               title="Aggiorna dati"
               aria-label="Aggiorna dati"
@@ -338,14 +441,133 @@ export function App() {
         )}
 
         {!activeGroup ? (
-          <div className="rounded-2xl border border-[#262E3A] bg-[#14181E] p-6 text-center space-y-2">
-            <p className="text-sm font-semibold text-[#E6E9EF]">Nessun gruppo trovato</p>
-            <p className="text-xs text-[#94A3B8]">
-              Crea o unisciti a un gruppo dall&apos;app desktop SpoolSplit, poi premi Aggiorna qui in alto.
-            </p>
-          </div>
+          <form
+            onSubmit={handleGroupOnboard}
+            className="max-w-md mx-auto rounded-2xl border border-[#262E3A] bg-[#14181E] p-4 space-y-3.5 text-xs"
+          >
+            <h2 className="text-sm font-semibold text-[#E6E9EF]">
+              Configura il gruppo condiviso
+            </h2>
+
+            <div className="grid grid-cols-2 rounded-xl bg-[#0D0F12] p-0.5 border border-[#262E3A]">
+              <button
+                type="button"
+                onClick={() => setOnboardMode("create")}
+                className={`py-1.5 rounded-lg font-medium flex items-center justify-center gap-1 cursor-pointer ${
+                  onboardMode === "create" ? "bg-[#1B2129] text-[#E6E9EF]" : "text-[#94A3B8]"
+                }`}
+              >
+                <Users className="w-3.5 h-3.5" /> Crea gruppo
+              </button>
+              <button
+                type="button"
+                onClick={() => setOnboardMode("join")}
+                className={`py-1.5 rounded-lg font-medium flex items-center justify-center gap-1 cursor-pointer ${
+                  onboardMode === "join" ? "bg-[#1B2129] text-[#E6E9EF]" : "text-[#94A3B8]"
+                }`}
+              >
+                <UserPlus className="w-3.5 h-3.5" /> Unisciti
+              </button>
+            </div>
+
+            {onboardMode === "create" ? (
+              <label className="block space-y-1">
+                <span className="text-[#94A3B8]">Nome gruppo</span>
+                <input
+                  type="text"
+                  required
+                  value={groupNameInput}
+                  onChange={(e) => setGroupNameInput(e.target.value)}
+                  className="w-full rounded-xl bg-[#0D0F12] border border-[#262E3A] px-3 py-2 text-[#E6E9EF]"
+                />
+              </label>
+            ) : (
+              <label className="block space-y-1">
+                <span className="text-[#94A3B8]">Codice invito</span>
+                <input
+                  type="text"
+                  required
+                  value={inviteCodeInput}
+                  onChange={(e) => setInviteCodeInput(e.target.value.toUpperCase())}
+                  placeholder="es. A1B2C3D4"
+                  className="w-full rounded-xl bg-[#0D0F12] border border-[#262E3A] px-3 py-2 font-mono uppercase text-[#E6E9EF]"
+                />
+              </label>
+            )}
+
+            <label className="block space-y-1">
+              <span className="text-[#94A3B8]">Il tuo nome</span>
+              <input
+                type="text"
+                required
+                placeholder="es. Marco"
+                value={displayNameInput}
+                onChange={(e) => setDisplayNameInput(e.target.value)}
+                className="w-full rounded-xl bg-[#0D0F12] border border-[#262E3A] px-3 py-2 text-[#E6E9EF]"
+              />
+            </label>
+
+            <label className="block space-y-1">
+              <span className="text-[#94A3B8]">Passphrase condivisa E2EE</span>
+              <input
+                type="password"
+                required
+                minLength={4}
+                value={onboardPassphrase}
+                onChange={(e) => setOnboardPassphrase(e.target.value)}
+                placeholder="Frase segreta scelta tra voi due"
+                className="w-full rounded-xl bg-[#0D0F12] border border-[#262E3A] px-3 py-2 text-[#E6E9EF]"
+              />
+            </label>
+
+            <button
+              type="submit"
+              disabled={onboardBusy}
+              className="w-full py-2.5 rounded-xl bg-[#F97316] hover:bg-[#EA580C] disabled:opacity-50 text-sm font-semibold text-[#0D0F12] cursor-pointer"
+            >
+              {onboardBusy
+                ? "Configurazione..."
+                : onboardMode === "create"
+                  ? "Crea gruppo"
+                  : "Unisciti al gruppo"}
+            </button>
+
+            {onboardErr && (
+              <p className="rounded-xl border border-[#EF4444]/40 bg-[#EF4444]/10 p-2 text-[#FECACA]">
+                {onboardErr}
+              </p>
+            )}
+          </form>
         ) : (
           <>
+            {/* Connected Printer & ACE Pro Status Strip */}
+            <section className="rounded-2xl border border-[#262E3A] bg-[#14181E] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2 min-w-0">
+                <Printer className="w-4 h-4 text-[#F97316] shrink-0" />
+                <span className="font-semibold text-[#E6E9EF] truncate">
+                  {activeGroup.connected_printer_name || "Anycubic Kobra 3"}
+                </span>
+                <span
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium border ${
+                    activeGroup.connected_printer_online
+                      ? "bg-[#22C55E]/15 border-[#22C55E]/40 text-[#86EFAC]"
+                      : "bg-[#1B2129] border-[#262E3A] text-[#94A3B8]"
+                  }`}
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      activeGroup.connected_printer_online ? "bg-[#22C55E]" : "bg-[#64748B]"
+                    }`}
+                  />
+                  {activeGroup.connected_printer_online ? "Collegata" : "Offline"}
+                </span>
+              </div>
+
+              <span className="text-[11px] text-[#94A3B8] tabular-nums">
+                ACE Pro: {mountedSpools.length}/4 caricati · Scaffale: {shelfSpools.length}
+              </span>
+            </section>
+
             <SummaryStrip spools={spools} myUserId={myUserId} partnerName={partnerName} />
 
             <LivePrintCard
@@ -357,38 +579,98 @@ export function App() {
             />
 
             {tab === "spools" ? (
-              <section className="space-y-2.5">
-                <div className="flex items-center justify-between">
-                  <h2 className="text-sm font-semibold text-[#E6E9EF]">
-                    Bobine condivise ({activeSpools.length})
-                  </h2>
-                </div>
+              <div className="space-y-4">
+                <section className="space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <h2 className="text-sm font-semibold text-[#E6E9EF] flex items-center gap-1.5">
+                      <Layers className="w-4 h-4 text-[#F97316]" />
+                      Unità ACE Pro (Slot 1–4)
+                    </h2>
+                  </div>
 
-                {activeSpools.length === 0 ? (
-                  <div className="rounded-2xl border border-dashed border-[#262E3A] bg-[#14181E] p-6 text-center space-y-2">
-                    <p className="text-sm font-medium text-[#E6E9EF]">Nessuna bobina registrata</p>
-                    <p className="text-xs text-[#94A3B8]">
-                      Tocca &quot;+ Nuova&quot; per aggiungere la prima bobina divisa 500g / 500g.
-                    </p>
-                  </div>
-                ) : (
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    {activeSpools.map((spool) => (
-                      <SpoolCard
-                        key={spool.id}
-                        spool={spool}
-                        members={members}
-                        myUserId={myUserId}
-                        onQuickAdjust={(sp) => {
-                          setModalTab("adjust");
-                          setModalSpool(sp);
-                          setModalOpen(true);
-                        }}
-                      />
-                    ))}
+                    {[1, 2, 3, 4].map((slotNum) => {
+                      const spool = mountedSpools.find((s) => s.ace_slot === slotNum);
+                      if (spool) {
+                        return (
+                          <SpoolCard
+                            key={spool.id}
+                            spool={spool}
+                            members={members}
+                            myUserId={myUserId}
+                            onQuickAdjust={(sp) => {
+                              setModalTab("adjust");
+                              setModalSpool(sp);
+                              setModalOpen(true);
+                            }}
+                            onMoveSlot={handleMoveSlot}
+                            onArchive={handleArchiveSpool}
+                          />
+                        );
+                      }
+                      return (
+                        <div
+                          key={`empty-ace-${slotNum}`}
+                          className="rounded-2xl border border-dashed border-[#262E3A] bg-[#14181E] p-3.5 flex items-center justify-between gap-2 text-xs"
+                        >
+                          <div className="flex items-center gap-2 text-[#94A3B8]">
+                            <Disc className="w-4 h-4 text-[#64748B]" />
+                            <span>
+                              <strong className="text-[#CBD5E1]">ACE #{slotNum}</strong> · Slot vuoto
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setModalTab("new_spool");
+                              setModalSpool(null);
+                              setModalAceSlot(slotNum);
+                              setModalOpen(true);
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-[#1B2129] hover:bg-[#242C37] border border-[#262E3A] text-[#CBD5E1] cursor-pointer"
+                          >
+                            <Plus className="w-3.5 h-3.5 text-[#F97316]" /> Aggiungi
+                          </button>
+                        </div>
+                      );
+                    })}
                   </div>
-                )}
-              </section>
+                </section>
+
+                <section className="space-y-2.5 pt-2 border-t border-[#262E3A]/80">
+                  <div className="flex items-center justify-between">
+                    <h2 className="text-sm font-semibold text-[#E6E9EF] flex items-center gap-1.5">
+                      <PackageOpen className="w-4 h-4 text-[#38BDF8]" />
+                      In Scaffale · Memoria ({shelfSpools.length})
+                    </h2>
+                    <span className="text-[11px] text-[#94A3B8]">Tolte dall&apos;ACE</span>
+                  </div>
+
+                  {shelfSpools.length === 0 ? (
+                    <div className="rounded-2xl border border-dashed border-[#262E3A] bg-[#14181E] p-5 text-center text-xs text-[#94A3B8]">
+                      Le bobine tolte dall&apos;ACE Pro con filamento residuo restano qui con le quote intatte.
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      {shelfSpools.map((spool) => (
+                        <SpoolCard
+                          key={spool.id}
+                          spool={spool}
+                          members={members}
+                          myUserId={myUserId}
+                          onQuickAdjust={(sp) => {
+                            setModalTab("adjust");
+                            setModalSpool(sp);
+                            setModalOpen(true);
+                          }}
+                          onMoveSlot={handleMoveSlot}
+                          onArchive={handleArchiveSpool}
+                        />
+                      ))}
+                    </div>
+                  )}
+                </section>
+              </div>
             ) : (
               <HistoryView
                 group={activeGroup}
@@ -424,6 +706,7 @@ export function App() {
               onClick={() => {
                 setModalTab("new_spool");
                 setModalSpool(null);
+                setModalAceSlot(1);
                 setModalOpen(true);
               }}
               className="flex flex-col items-center justify-center gap-0.5 py-1.5 rounded-xl text-[11px] font-semibold bg-[#F97316] text-[#0D0F12] cursor-pointer"
@@ -451,6 +734,7 @@ export function App() {
           open={modalOpen}
           initialTab={modalTab}
           initialSpool={modalSpool}
+          initialAceSlot={modalAceSlot}
           group={activeGroup}
           members={members}
           spools={spools}

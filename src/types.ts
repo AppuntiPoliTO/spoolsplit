@@ -20,12 +20,20 @@ export interface AppSettings {
   supabase_publishable_key: string;
 }
 
+export interface AceSlotReading {
+  slot_index: number;
+  loaded: boolean;
+  material: string;
+  color_hex: string;
+  sku: string | null;
+}
+
 export interface AnycubicPrinterSummary {
   id: string;
   name: string;
   model: string;
   online: boolean;
-  ace_slots: string[];
+  ace_slots: AceSlotReading[];
 }
 
 export interface CloudDiagnosticReport {
@@ -56,6 +64,9 @@ export interface GroupRecord {
   anycubic_token_nonce: string | null;
   anycubic_token_updated_at: string | null;
   selected_printer_id: string | null;
+  connected_printer_name: string | null;
+  connected_printer_online: boolean;
+  ace_slots_snapshot: AceSlotReading[];
 }
 
 export interface GroupMemberRecord {
@@ -84,6 +95,9 @@ export interface Spool {
   color_hex: string;
   initial_total_grams: number;
   ace_slot: number | null;
+  last_ace_slot: number | null;
+  ace_sku: string | null;
+  source: string;
   low_threshold_grams: number;
   archived: boolean;
   updated_at: string;
@@ -128,6 +142,8 @@ export interface PrinterTelemetry {
   nozzle_temp_c: number | null;
   bed_temp_c: number | null;
   printer_name: string;
+  printer_online: boolean;
+  ace_slots: AceSlotReading[];
   is_mock: boolean;
   token_expired: boolean;
   last_error: string | null;

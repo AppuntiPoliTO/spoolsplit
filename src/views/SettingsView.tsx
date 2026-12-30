@@ -237,6 +237,39 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
           </p>
         )}
 
+        {snapshot.cloud_printers.length > 0 && (
+          <div className="rounded-lg border border-[#262E3A] bg-[#0D0F12] p-2.5 space-y-2">
+            <div className="flex items-center justify-between text-[11px]">
+              <span className="font-medium text-[#E6E9EF]">
+                Stampante rilevata: {snapshot.cloud_printers[0].name}
+              </span>
+              <span
+                className={
+                  snapshot.cloud_printers[0].online ? "text-[#86EFAC]" : "text-[#94A3B8]"
+                }
+              >
+                {snapshot.cloud_printers[0].online ? "Online" : "Offline"}
+              </span>
+            </div>
+            {snapshot.cloud_printers[0].ace_slots.length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {snapshot.cloud_printers[0].ace_slots.map((sl) => (
+                  <span
+                    key={sl.slot_index}
+                    className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-[#1B2129] border border-[#262E3A] text-[11px] text-[#CBD5E1]"
+                  >
+                    <span
+                      className="w-2.5 h-2.5 rounded-full border border-white/20"
+                      style={{ backgroundColor: sl.loaded ? sl.color_hex : "#334155" }}
+                    />
+                    ACE #{sl.slot_index}: {sl.loaded ? sl.material : "Vuoto"}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Collapsible 20-second token guide */}
         <div className="rounded-lg border border-[#262E3A] bg-[#0D0F12]">
           <button

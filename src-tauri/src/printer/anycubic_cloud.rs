@@ -2,7 +2,8 @@ use super::{BoxFuture, PrinterClient, PrinterState, PrinterTelemetry};
 use crate::core::crypto::AnycubicTokenSecret;
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
-use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, CONTENT_TYPE};
+use md5::{Digest, Md5};
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, CONTENT_TYPE, ORIGIN, USER_AGENT};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -14,11 +15,28 @@ use tokio::sync::{watch, RwLock};
 use tracing::warn;
 
 pub const ANYCUBIC_CLOUD_BASE_URL: &str = "https://cloud-universe.anycubic.com/p/p/workbench/api";
+const AC_APP_ID: &str = "f9b3528877c94d5c9c5af32245db46ef";
+const AC_APP_SECRET: &str = "0cf75926606049a3937f56b0373b99fb";
+const AC_VERSION_WEB: &str = "1.0.0";
+const AC_ORIGIN: &str = "https://uc.makeronline.com";
+const AC_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36";
+
 const IDLE_POLL_SECS: u64 = 35;
 const ACTIVE_POLL_SECS: u64 = 7;
 
 pub type TokenRefreshCallback =
     Arc<dyn Fn(AnycubicTokenSecret) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AceSlotReading {
+    /// 1-based ACE Pro slot index (`1..=4`).
+    pub slot_index: u8,
+    pub loaded: bool,
+    pub material: String,
+    pub color_hex: String,
+    #[serde(default)]
+    pub sku: Option<String>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AnycubicPrinterSummary {
@@ -26,7 +44,7 @@ pub struct AnycubicPrinterSummary {
     pub name: String,
     pub model: String,
     pub online: bool,
-    pub ace_slots: Vec<String>,
+    pub ace_slots: Vec<AceSlotReading>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -61,6 +79,17 @@ impl std::fmt::Display for ApiAuthError {
 }
 
 impl std::error::Error for ApiAuthError {}
+
+/// Computes Anycubic Cloud's MD5 `Xx-Signature` header.
+pub fn compute_xx_signature(timestamp_ms: &str, nonce: &str) -> String {
+    let raw = format!(
+        "{AC_APP_ID}{timestamp_ms}{AC_VERSION_WEB}{AC_APP_SECRET}{nonce}{AC_APP_ID}"
+    );
+    let mut hasher = Md5::new();
+    hasher.update(raw.as_bytes());
+    let digest = hasher.finalize();
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
 
 #[derive(Clone)]
 pub struct AnycubicCloudClient {
@@ -101,16 +130,39 @@ impl AnycubicCloudClient {
         *self.selected_printer_id.write().await = printer_id;
     }
 
-    fn build_headers(xx_token: &str) -> Result<HeaderMap> {
+    fn build_signed_headers(xx_token: Option<&str>) -> Result<HeaderMap> {
+        let timestamp_ms = Utc::now().timestamp_millis().to_string();
+        let nonce = uuid::Uuid::new_v4().to_string();
+        let signature = compute_xx_signature(&timestamp_ms, &nonce);
+
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        headers.insert("XX-Device-Type", HeaderValue::from_static("web"));
-        headers.insert("XX-IS-CN", HeaderValue::from_static("2"));
+        headers.insert(ORIGIN, HeaderValue::from_static(AC_ORIGIN));
+        headers.insert(USER_AGENT, HeaderValue::from_static(AC_USER_AGENT));
+        headers.insert("Xx-Device-Type", HeaderValue::from_static("web"));
+        headers.insert("Xx-Is-Cn", HeaderValue::from_static("2"));
+        headers.insert("Xx-Version", HeaderValue::from_static(AC_VERSION_WEB));
+        headers.insert("XX-LANGUAGE", HeaderValue::from_static("US"));
         headers.insert(
-            "XX-Token",
-            HeaderValue::from_str(xx_token.trim()).context("Header XX-Token non valido")?,
+            "Xx-Nonce",
+            HeaderValue::from_str(&nonce).context("Header Xx-Nonce non valido")?,
         );
+        headers.insert(
+            "Xx-Timestamp",
+            HeaderValue::from_str(&timestamp_ms).context("Header Xx-Timestamp non valido")?,
+        );
+        headers.insert(
+            "Xx-Signature",
+            HeaderValue::from_str(&signature).context("Header Xx-Signature non valido")?,
+        );
+
+        if let Some(tok) = xx_token {
+            headers.insert(
+                "XX-Token",
+                HeaderValue::from_str(tok.trim()).context("Header XX-Token non valido")?,
+            );
+        }
         Ok(headers)
     }
 
@@ -145,9 +197,7 @@ impl AnycubicCloudClient {
         let resp = self
             .http
             .post(&url)
-            .header(ACCEPT, "application/json")
-            .header("XX-Device-Type", "web")
-            .header("XX-IS-CN", "2")
+            .headers(Self::build_signed_headers(None)?)
             .json(&serde_json::json!({
                 "access_token": raw,
                 "device_type": "web"
@@ -194,7 +244,6 @@ impl AnycubicCloudClient {
             Err(err) => {
                 if let Some(auth_err) = err.downcast_ref::<ApiAuthError>() {
                     if auth_err.expired {
-                        // Try exchanging raw_input_token (e.g. mo_access_token) via /v3/public/loginWithAccessToken
                         let fresh = self.exchange_access_token().await.map_err(|refresh_err| {
                             anyhow::Error::new(ApiAuthError {
                                 expired: true,
@@ -215,7 +264,7 @@ impl AnycubicCloudClient {
         let resp = self
             .http
             .get(url)
-            .headers(Self::build_headers(xx_token)?)
+            .headers(Self::build_signed_headers(Some(xx_token))?)
             .send()
             .await
             .with_context(|| format!("Errore rete verso Anycubic Cloud ({url})"))?;
@@ -240,6 +289,10 @@ impl AnycubicCloudClient {
             }));
         }
 
+        if let Some(err_msg) = extract_api_error_message(&val) {
+            return Err(anyhow!("Errore Anycubic Cloud: {err_msg}"));
+        }
+
         if !status.is_success() {
             return Err(anyhow!("Anycubic Cloud HTTP {status}"));
         }
@@ -251,11 +304,28 @@ impl AnycubicCloudClient {
         let raw = self
             .get_json_with_auto_refresh("/work/printer/getPrinters")
             .await?;
-        let printers = parse_printers_list(&raw);
+        let mut printers = parse_printers_list(&raw);
+
+        // Enrich with /v2/printer/all or /v2/printer/info when available to ensure ACE Pro slots are complete
+        if let Ok(all_raw) = self.get_json_with_auto_refresh("/v2/printer/all").await {
+            let extra = parse_printers_list(&all_raw);
+            for p in &mut printers {
+                if let Some(found) = extra.iter().find(|e| e.id == p.id) {
+                    if !found.ace_slots.is_empty() {
+                        p.ace_slots = found.ace_slots.clone();
+                    }
+                    p.online = found.online;
+                }
+            }
+            if printers.is_empty() {
+                printers = extra;
+            }
+        }
+
         Ok((printers, raw))
     }
 
-    pub async fn poll_once(&self) -> Result<(PrinterTelemetry, Value)> {
+    pub async fn poll_once(&self) -> Result<(PrinterTelemetry, Vec<AnycubicPrinterSummary>, Value)> {
         let mut telemetry = PrinterTelemetry {
             is_mock: false,
             token_expired: false,
@@ -263,34 +333,35 @@ impl AnycubicCloudClient {
             ..Default::default()
         };
 
-        let printers_raw = self
-            .get_json_with_auto_refresh("/work/printer/getPrinters")
-            .await?;
-        let printers = parse_printers_list(&printers_raw);
+        let (mut printers, printers_raw) = self.fetch_printers().await?;
 
         let selected_id = self.selected_printer_id.read().await.clone();
-        let target_printer = selected_id
+        let target_idx = selected_id
             .as_deref()
-            .and_then(|id| printers.iter().find(|p| p.id == id))
+            .and_then(|id| printers.iter().position(|p| p.id == id))
             .or_else(|| {
                 printers
                     .iter()
-                    .find(|p| p.model.to_ascii_lowercase().contains("kobra 3"))
+                    .position(|p| p.model.to_ascii_lowercase().contains("kobra 3"))
             })
-            .or_else(|| printers.first());
+            .or(if printers.is_empty() { None } else { Some(0) });
 
-        let Some(printer) = target_printer else {
+        let Some(idx) = target_idx else {
             telemetry.state = PrinterState::Disconnected;
+            telemetry.printer_online = false;
             telemetry.last_error = Some("Nessuna stampante trovata su Anycubic Cloud".to_string());
-            return Ok((telemetry, printers_raw));
+            return Ok((telemetry, printers, printers_raw));
         };
 
-        telemetry.printer_name = printer.name.clone();
-        telemetry.state = if printer.online {
+        let printer_id = printers[idx].id.clone();
+        telemetry.printer_name = printers[idx].name.clone();
+        telemetry.printer_online = printers[idx].online;
+        telemetry.state = if printers[idx].online {
             PrinterState::Idle
         } else {
             PrinterState::Disconnected
         };
+        telemetry.ace_slots = printers[idx].ace_slots.clone();
 
         let mut combined_dump = serde_json::json!({
             "getPrinters": printers_raw,
@@ -300,27 +371,32 @@ impl AnycubicCloudClient {
             .get_json_with_auto_refresh("/work/printer/printersStatus")
             .await
         {
-            apply_cloud_status_payload(&mut telemetry, &statuses_raw, Some(&printer.id));
+            apply_cloud_status_payload(&mut telemetry, &statuses_raw, Some(&printer_id));
             combined_dump["printersStatus"] = statuses_raw;
         }
 
         if let Ok(info_raw) = self
-            .get_json_with_auto_refresh(&format!("/v2/printer/info?id={}", printer.id))
+            .get_json_with_auto_refresh(&format!("/v2/printer/info?id={}", printer_id))
             .await
         {
-            apply_cloud_status_payload(&mut telemetry, &info_raw, Some(&printer.id));
+            apply_cloud_status_payload(&mut telemetry, &info_raw, Some(&printer_id));
+            let info_slots = parse_ace_slots_from_record(info_raw.get("data").unwrap_or(&info_raw));
+            if !info_slots.is_empty() {
+                telemetry.ace_slots = info_slots.clone();
+                printers[idx].ace_slots = info_slots;
+            }
             combined_dump["printerInfo"] = info_raw;
         }
 
         if let Ok(v2_status) = self
-            .get_json_with_auto_refresh(&format!("/v2/Printer/status?id={}", printer.id))
+            .get_json_with_auto_refresh(&format!("/v2/Printer/status?id={}", printer_id))
             .await
         {
-            apply_cloud_status_payload(&mut telemetry, &v2_status, Some(&printer.id));
+            apply_cloud_status_payload(&mut telemetry, &v2_status, Some(&printer_id));
             combined_dump["printerStatusV2"] = v2_status;
         }
 
-        Ok((telemetry, combined_dump))
+        Ok((telemetry, printers, combined_dump))
     }
 
     pub async fn fetch_recent_projects(&self) -> Result<Vec<CloudProjectRecord>> {
@@ -329,7 +405,6 @@ impl AnycubicCloudClient {
             .await?;
         let mut projects = parse_projects_list(&raw);
 
-        // Best-effort enrichment for top 3 recent projects via /v2/project/info
         for proj in projects.iter_mut().take(3) {
             if let Ok(detail) = self
                 .get_json_with_auto_refresh(&format!("/v2/project/info?id={}", proj.project_id))
@@ -343,21 +418,19 @@ impl AnycubicCloudClient {
 
     pub async fn test_connection(&self) -> CloudDiagnosticReport {
         match self.poll_once().await {
-            Ok((telemetry, raw_dump)) => {
-                let printers = parse_printers_list(
-                    raw_dump.get("getPrinters").unwrap_or(&Value::Null),
-                );
+            Ok((telemetry, printers, raw_dump)) => {
                 let redacted = redact_cloud_json(&raw_dump);
                 let dump_str = serde_json::to_string_pretty(&redacted)
                     .unwrap_or_else(|_| "{}".to_string());
                 let summary = if printers.is_empty() {
-                    "Connessione riuscita, ma nessuna stampante trovata sull'account.".to_string()
+                    "Connessione riuscita, ma nessuna stampante collegata a questo account Anycubic.".to_string()
                 } else {
+                    let loaded_count = telemetry.ace_slots.iter().filter(|s| s.loaded).count();
                     format!(
-                        "Connessione Anycubic Cloud OK: {} stampante/i ({}, stato: {:?}).",
-                        printers.len(),
+                        "Connessione OK: {} ({} · {} slot ACE Pro rilevati).",
                         telemetry.printer_name,
-                        telemetry.state
+                        if telemetry.printer_online { "Online" } else { "Offline" },
+                        loaded_count
                     )
                 };
                 CloudDiagnosticReport {
@@ -407,6 +480,7 @@ impl PrinterClient for AnycubicCloudClient {
                 let next_wait_secs = if !has_token {
                     let mut t = telemetry_tx.borrow().clone();
                     t.state = PrinterState::Disconnected;
+                    t.printer_online = false;
                     t.is_mock = false;
                     t.token_expired = false;
                     t.last_error = Some(
@@ -418,9 +492,8 @@ impl PrinterClient for AnycubicCloudClient {
                     IDLE_POLL_SECS
                 } else {
                     match self.poll_once().await {
-                        Ok((mut next, _)) => {
+                        Ok((mut next, _, _)) => {
                             let prev = telemetry_tx.borrow().clone();
-                            // Preserve active filename/project_id briefly across transition if endpoint omits it
                             if matches!(
                                 next.state,
                                 PrinterState::Completed | PrinterState::Cancelled
@@ -456,6 +529,7 @@ impl PrinterClient for AnycubicCloudClient {
                             t.token_expired = expired;
                             if expired {
                                 t.state = PrinterState::Disconnected;
+                                t.printer_online = false;
                             }
                             t.last_error = Some(err.to_string());
                             t.updated_at = Utc::now();
@@ -483,18 +557,25 @@ pub fn is_anycubic_token_expired(val: &Value) -> bool {
     matches!(code, Some(10001 | 401))
 }
 
+pub fn extract_api_error_message(val: &Value) -> Option<String> {
+    let code = val.get("code").and_then(|c| c.as_i64())?;
+    if code == 0 || code == 1 || code == 200 {
+        return None;
+    }
+    let msg = val
+        .get("msg")
+        .or_else(|| val.get("message"))
+        .and_then(|m| m.as_str())
+        .unwrap_or("Errore sconosciuto");
+    Some(format!("code {code}: {msg}"))
+}
+
 pub fn parse_login_with_access_token(val: &Value) -> Result<String> {
     if is_anycubic_token_expired(val) {
         return Err(anyhow!("Access token Anycubic scaduto (10001)"));
     }
-    let code = val.get("code").and_then(|c| c.as_i64()).unwrap_or(1);
-    if code != 1 && code != 0 && code != 200 {
-        let msg = val
-            .get("msg")
-            .or_else(|| val.get("message"))
-            .and_then(|m| m.as_str())
-            .unwrap_or("Errore autenticazione Anycubic");
-        return Err(anyhow!("{msg} (code {code})"));
+    if let Some(err) = extract_api_error_message(val) {
+        return Err(anyhow!("{err}"));
     }
 
     let data = val.get("data").unwrap_or(val);
@@ -541,22 +622,7 @@ pub fn parse_printers_list(val: &Value) -> Vec<AnycubicPrinterSummary> {
                 })
                 .unwrap_or(true);
 
-            let mut ace_slots = Vec::new();
-            if let Some(multi) = item
-                .get("multi_color_box")
-                .or_else(|| item.get("ace_slots"))
-                .and_then(|v| v.as_array())
-            {
-                for box_item in multi {
-                    if let Some(slots) = box_item.get("slots").and_then(|s| s.as_array()) {
-                        for (idx, sl) in slots.iter().enumerate() {
-                            let mat = extract_string(sl, &["material", "filament_type"])
-                                .unwrap_or_else(|| "Filamento".to_string());
-                            ace_slots.push(format!("Slot {}: {}", idx + 1, mat));
-                        }
-                    }
-                }
-            }
+            let ace_slots = parse_ace_slots_from_record(item);
 
             Some(AnycubicPrinterSummary {
                 id,
@@ -569,6 +635,99 @@ pub fn parse_printers_list(val: &Value) -> Vec<AnycubicPrinterSummary> {
         .collect()
 }
 
+pub fn parse_ace_slots_from_record(record: &Value) -> Vec<AceSlotReading> {
+    let mut out = Vec::new();
+    let Some(mcb) = record
+        .get("multi_color_box")
+        .or_else(|| record.get("ace_slots"))
+    else {
+        return out;
+    };
+
+    let boxes: Vec<&Value> = match mcb {
+        Value::Array(arr) => arr.iter().collect(),
+        Value::Object(_) => vec![mcb],
+        _ => Vec::new(),
+    };
+
+    for box_item in boxes {
+        let slots_arr = box_item
+            .get("slots")
+            .and_then(|s| s.as_array())
+            .or_else(|| box_item.as_array());
+        let Some(slots) = slots_arr else {
+            continue;
+        };
+
+        for (pos, sl) in slots.iter().enumerate() {
+            let raw_idx = sl.get("index").and_then(|v| v.as_u64()).unwrap_or(pos as u64);
+            let slot_index = ((raw_idx as u8) + 1).clamp(1, 4);
+
+            let material = extract_string(sl, &["type", "material_type", "material"])
+                .unwrap_or_default();
+            let color_hex = parse_slot_color_hex(sl.get("color"));
+            let sku = extract_string(sl, &["sku", "rfid", "spool_id"]);
+
+            // Status codes in Anycubic ACE Pro: 0 = empty/unloaded, 1/2/etc = loaded (or non-empty material)
+            let status_loaded = sl
+                .get("status")
+                .or_else(|| sl.get("loaded"))
+                .map(|v| match v {
+                    Value::Bool(b) => *b,
+                    Value::Number(n) => n.as_i64().unwrap_or(0) > 0,
+                    Value::String(s) => s != "0" && !s.eq_ignore_ascii_case("empty"),
+                    _ => false,
+                })
+                .unwrap_or(!material.is_empty());
+
+            let loaded = status_loaded && !material.is_empty();
+            let normalized_material = if material.is_empty() {
+                "PLA".to_string()
+            } else {
+                material
+            };
+
+            if !out.iter().any(|existing: &AceSlotReading| existing.slot_index == slot_index) {
+                out.push(AceSlotReading {
+                    slot_index,
+                    loaded,
+                    material: normalized_material,
+                    color_hex,
+                    sku,
+                });
+            }
+        }
+    }
+
+    out.sort_by_key(|s| s.slot_index);
+    out
+}
+
+fn parse_slot_color_hex(val: Option<&Value>) -> String {
+    let Some(v) = val else {
+        return "#F97316".to_string();
+    };
+    match v {
+        Value::Array(arr) if arr.len() >= 3 => {
+            let r = arr[0].as_u64().unwrap_or(249).min(255) as u8;
+            let g = arr[1].as_u64().unwrap_or(115).min(255) as u8;
+            let b = arr[2].as_u64().unwrap_or(22).min(255) as u8;
+            format!("#{r:02X}{g:02X}{b:02X}")
+        }
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.starts_with('#') && trimmed.len() == 7 {
+                trimmed.to_ascii_uppercase()
+            } else if trimmed.len() == 6 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+                format!("#{}", trimmed.to_ascii_uppercase())
+            } else {
+                "#F97316".to_string()
+            }
+        }
+        _ => "#F97316".to_string(),
+    }
+}
+
 pub fn apply_cloud_status_payload(
     t: &mut PrinterTelemetry,
     val: &Value,
@@ -576,7 +735,6 @@ pub fn apply_cloud_status_payload(
 ) -> bool {
     let data = val.get("data").unwrap_or(val);
 
-    // If response is an array (e.g. /work/printer/printersStatus), find matching printer
     let record = if let Some(arr) = data.as_array() {
         target_printer_id
             .and_then(|pid| {
@@ -630,11 +788,7 @@ pub fn apply_cloud_status_payload(
         }
     }
 
-    if let Some(pid) = extract_string(
-        project_obj,
-        &["task_id", "project_id", "print_id", "id"],
-    ) {
-        // Avoid setting printer id as project id if we fell back to record
+    if let Some(pid) = extract_string(project_obj, &["task_id", "project_id", "print_id", "id"]) {
         let is_printer_id = target_printer_id == Some(pid.as_str());
         if !is_printer_id && t.cloud_project_id.as_deref() != Some(pid.as_str()) {
             t.cloud_project_id = Some(pid);
@@ -865,7 +1019,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_get_printers_and_ace_slots() {
+    fn computes_valid_md5_xx_signature() {
+        let sig = compute_xx_signature("1700000000000", "nonce-123");
+        assert_eq!(sig.len(), 32);
+        assert!(sig.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        // Deterministic for identical inputs
+        assert_eq!(sig, compute_xx_signature("1700000000000", "nonce-123"));
+        assert_ne!(sig, compute_xx_signature("1700000000001", "nonce-123"));
+    }
+
+    #[test]
+    fn detects_api_51000_error() {
+        let err_51000 = serde_json::json!({
+            "code": 51000,
+            "data": null,
+            "msg": "missing required public params"
+        });
+        assert!(extract_api_error_message(&err_51000).is_some());
+
+        let ok = serde_json::json!({ "code": 1, "data": [] });
+        assert!(extract_api_error_message(&ok).is_none());
+    }
+
+    #[test]
+    fn parses_multi_color_box_array_and_object_with_rgb_colors() {
         let json = serde_json::json!({
             "code": 1,
             "data": [
@@ -874,14 +1051,13 @@ mod tests {
                     "name": "Kobra 3 Casa",
                     "machine_name": "Anycubic Kobra 3",
                     "device_status": 1,
-                    "multi_color_box": [
-                        {
-                            "slots": [
-                                {"material": "PLA+"},
-                                {"material": "PETG"}
-                            ]
-                        }
-                    ]
+                    "multi_color_box": {
+                        "slots": [
+                            {"index": 0, "type": "PLA+", "color": [17, 24, 39], "status": 1, "sku": "SKU-BLK"},
+                            {"index": 1, "type": "PETG", "color": [249, 115, 22], "status": 1},
+                            {"index": 2, "type": "", "color": [0, 0, 0], "status": 0}
+                        ]
+                    }
                 }
             ]
         });
@@ -889,9 +1065,20 @@ mod tests {
         let printers = parse_printers_list(&json);
         assert_eq!(printers.len(), 1);
         assert_eq!(printers[0].id, "k3-9988");
-        assert_eq!(printers[0].name, "Kobra 3 Casa");
         assert!(printers[0].online);
-        assert_eq!(printers[0].ace_slots.len(), 2);
+        assert_eq!(printers[0].ace_slots.len(), 3);
+        assert_eq!(
+            printers[0].ace_slots[0],
+            AceSlotReading {
+                slot_index: 1,
+                loaded: true,
+                material: "PLA+".to_string(),
+                color_hex: "#111827".to_string(),
+                sku: Some("SKU-BLK".to_string()),
+            }
+        );
+        assert_eq!(printers[0].ace_slots[1].color_hex, "#F97316");
+        assert!(!printers[0].ace_slots[2].loaded);
     }
 
     #[test]

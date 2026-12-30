@@ -1,27 +1,60 @@
 import { useState, type FormEvent } from "react";
-import { Lock, LogIn } from "lucide-react";
+import { Lock, LogIn, UserPlus } from "lucide-react";
 import { supabase } from "../lib/supabase";
 
+function translateAuthError(msg: string): string {
+  const lower = msg.toLowerCase();
+  if (lower.includes("invalid login credentials")) {
+    return "Email o password non validi.";
+  }
+  if (lower.includes("email not confirmed")) {
+    return "Email non ancora confermata. Controlla la casella di posta (o disattiva 'Confirm email' su Supabase).";
+  }
+  if (lower.includes("already registered")) {
+    return "Esiste già un account con questa email. Usa 'Accedi'.";
+  }
+  if (lower.includes("password should be at least")) {
+    return "La password deve contenere almeno 6 caratteri.";
+  }
+  return msg;
+}
+
 export function LoginView() {
+  const [mode, setMode] = useState<"signin" | "signup">("signin");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [info, setInfo] = useState<string | null>(null);
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setError(null);
+    setInfo(null);
     setBusy(true);
     try {
-      const { error: signInError } = await supabase.auth.signInWithPassword({
-        email: email.trim(),
-        password,
-      });
-      if (signInError) {
-        setError(signInError.message);
+      if (mode === "signin") {
+        const { error: signInError } = await supabase.auth.signInWithPassword({
+          email: email.trim(),
+          password,
+        });
+        if (signInError) {
+          setError(translateAuthError(signInError.message));
+        }
+      } else {
+        const { data, error: signUpError } = await supabase.auth.signUp({
+          email: email.trim(),
+          password,
+        });
+        if (signUpError) {
+          setError(translateAuthError(signUpError.message));
+        } else if (!data.session) {
+          setInfo("Account creato! Se hai la conferma attiva, controlla l'email e poi accedi.");
+          setMode("signin");
+        }
       }
     } catch (err) {
-      setError(String(err));
+      setError(translateAuthError(String(err)));
     } finally {
       setBusy(false);
     }
@@ -46,8 +79,37 @@ export function LoginView() {
           onSubmit={handleSubmit}
           className="rounded-2xl border border-[#262E3A] bg-[#14181E] p-4 space-y-3.5"
         >
+          <div className="grid grid-cols-2 rounded-xl bg-[#0D0F12] p-0.5 border border-[#262E3A]">
+            <button
+              type="button"
+              onClick={() => {
+                setMode("signin");
+                setError(null);
+              }}
+              className={`py-1.5 rounded-lg text-xs font-medium cursor-pointer ${
+                mode === "signin" ? "bg-[#1B2129] text-[#E6E9EF]" : "text-[#94A3B8]"
+              }`}
+            >
+              Accedi
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMode("signup");
+                setError(null);
+              }}
+              className={`py-1.5 rounded-lg text-xs font-medium cursor-pointer ${
+                mode === "signup" ? "bg-[#1B2129] text-[#E6E9EF]" : "text-[#94A3B8]"
+              }`}
+            >
+              Registrati
+            </button>
+          </div>
+
           <p className="text-xs text-[#94A3B8] leading-relaxed">
-            Accedi con lo stesso account email e password usato nell&apos;app desktop SpoolSplit.
+            {mode === "signin"
+              ? "Usa la stessa email e password dell'app desktop SpoolSplit."
+              : "Crea il tuo account personale per dividere le bobine con il tuo amico."}
           </p>
 
           <label className="block space-y-1">
@@ -68,7 +130,8 @@ export function LoginView() {
             <input
               type="password"
               required
-              autoComplete="current-password"
+              minLength={6}
+              autoComplete={mode === "signin" ? "current-password" : "new-password"}
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               placeholder="••••••••"
@@ -81,13 +144,26 @@ export function LoginView() {
             disabled={busy}
             className="w-full py-2.5 rounded-xl bg-[#F97316] hover:bg-[#EA580C] active:bg-[#C2410C] disabled:opacity-50 text-sm font-semibold text-[#0D0F12] flex items-center justify-center gap-2 cursor-pointer"
           >
-            <LogIn className="w-4 h-4" />
-            {busy ? "Accesso in corso..." : "Accedi"}
+            {mode === "signin" ? (
+              <LogIn className="w-4 h-4" />
+            ) : (
+              <UserPlus className="w-4 h-4" />
+            )}
+            {busy
+              ? "Attendere..."
+              : mode === "signin"
+                ? "Accedi"
+                : "Crea account"}
           </button>
 
           {error && (
             <div className="rounded-xl border border-[#EF4444]/40 bg-[#EF4444]/10 p-2.5 text-xs text-[#FECACA]">
               {error}
+            </div>
+          )}
+          {info && (
+            <div className="rounded-xl border border-[#22C55E]/40 bg-[#22C55E]/10 p-2.5 text-xs text-[#86EFAC]">
+              {info}
             </div>
           )}
         </form>

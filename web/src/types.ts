@@ -1,5 +1,13 @@
 export type PrintAssignment = "self_user" | "partner_user" | "split5050";
 
+export interface AceSlotSnapshot {
+  slot_index: number;
+  loaded: boolean;
+  material: string;
+  color_hex: string;
+  sku?: string | null;
+}
+
 export interface GroupRecord {
   id: string;
   name: string;
@@ -7,6 +15,9 @@ export interface GroupRecord {
   kdf_salt: string;
   created_by: string;
   created_at: string;
+  connected_printer_name?: string | null;
+  connected_printer_online?: boolean;
+  ace_slots_snapshot?: AceSlotSnapshot[];
 }
 
 export interface GroupMember {
@@ -35,6 +46,9 @@ export interface SpoolRow {
   color_hex: string;
   initial_total_grams: number;
   ace_slot: number | null;
+  last_ace_slot?: number | null;
+  ace_sku?: string | null;
+  source?: string;
   low_threshold_grams: number;
   archived: boolean;
   updated_at: string;

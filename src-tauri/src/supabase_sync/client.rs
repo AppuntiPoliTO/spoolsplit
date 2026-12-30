@@ -1,4 +1,5 @@
 use crate::core::spool_engine::{Spool, SpoolQuota, UserDeduction};
+use crate::printer::anycubic_cloud::AceSlotReading;
 use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE};
@@ -37,6 +38,12 @@ pub struct GroupRecord {
     pub anycubic_token_updated_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub selected_printer_id: Option<String>,
+    #[serde(default)]
+    pub connected_printer_name: Option<String>,
+    #[serde(default)]
+    pub connected_printer_online: bool,
+    #[serde(default)]
+    pub ace_slots_snapshot: Vec<AceSlotReading>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,6 +143,12 @@ struct RawSpoolRow {
     color_hex: String,
     initial_total_grams: f64,
     ace_slot: Option<u8>,
+    #[serde(default)]
+    last_ace_slot: Option<u8>,
+    #[serde(default)]
+    ace_sku: Option<String>,
+    #[serde(default)]
+    source: String,
     low_threshold_grams: f64,
     archived: bool,
     updated_at: DateTime<Utc>,
@@ -386,7 +399,7 @@ impl SupabaseClient {
     pub async fn fetch_user_groups(&self) -> Result<Vec<GroupRecord>> {
         let sess = self.ensure_valid_jwt().await?;
         let url = format!(
-            "{}/rest/v1/groups?select=id,name,invite_code,kdf_salt,created_by,created_at,encrypted_anycubic_token,anycubic_token_nonce,anycubic_token_updated_at,selected_printer_id&order=created_at.asc",
+            "{}/rest/v1/groups?select=id,name,invite_code,kdf_salt,created_by,created_at,encrypted_anycubic_token,anycubic_token_nonce,anycubic_token_updated_at,selected_printer_id,connected_printer_name,connected_printer_online,ace_slots_snapshot&order=created_at.asc",
             self.base_url
         );
         let resp = self
@@ -397,6 +410,57 @@ impl SupabaseClient {
             .await?;
 
         parse_json_response(resp, "fetch_user_groups").await
+    }
+
+    pub async fn update_group_printer_status(
+        &self,
+        group_id: Uuid,
+        printer_name: Option<&str>,
+        online: bool,
+        ace_slots: &[AceSlotReading],
+    ) -> Result<GroupRecord> {
+        let sess = self.ensure_valid_jwt().await?;
+        let url = format!("{}/rest/v1/rpc/update_group_printer_status", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .headers(self.authed_headers(&sess.access_token)?)
+            .json(&serde_json::json!({
+                "p_group_id": group_id,
+                "p_printer_name": printer_name,
+                "p_online": online,
+                "p_ace_slots": ace_slots,
+            }))
+            .send()
+            .await?;
+
+        parse_json_response(resp, "update_group_printer_status").await
+    }
+
+    pub async fn move_spool_slot(
+        &self,
+        spool_id: Uuid,
+        new_ace_slot: Option<u8>,
+    ) -> Result<()> {
+        let sess = self.ensure_valid_jwt().await?;
+        let url = format!("{}/rest/v1/rpc/move_spool_slot", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .headers(self.authed_headers(&sess.access_token)?)
+            .json(&serde_json::json!({
+                "p_spool_id": spool_id,
+                "p_new_ace_slot": new_ace_slot,
+            }))
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("move_spool_slot fallita ({status}): {body}"));
+        }
+        Ok(())
     }
 
     pub async fn upsert_group_anycubic_token(
@@ -529,7 +593,7 @@ impl SupabaseClient {
     ) -> Result<Vec<Spool>> {
         let sess = self.ensure_valid_jwt().await?;
         let url = format!(
-            "{}/rest/v1/spools?group_id=eq.{}&select=id,group_id,name,material,color_hex,initial_total_grams,ace_slot,low_threshold_grams,archived,updated_at,spool_quotas(id,spool_id,user_id,initial_grams,remaining_grams,updated_at)&order=updated_at.desc",
+            "{}/rest/v1/spools?group_id=eq.{}&select=id,group_id,name,material,color_hex,initial_total_grams,ace_slot,last_ace_slot,ace_sku,source,low_threshold_grams,archived,updated_at,spool_quotas(id,spool_id,user_id,initial_grams,remaining_grams,updated_at)&order=updated_at.desc",
             self.base_url, group_id
         );
         let resp = self
@@ -571,6 +635,9 @@ impl SupabaseClient {
                     color_hex: r.color_hex,
                     initial_total_grams: r.initial_total_grams,
                     ace_slot: r.ace_slot,
+                    last_ace_slot: r.last_ace_slot,
+                    ace_sku: r.ace_sku,
+                    source: if r.source.is_empty() { "manual".to_string() } else { r.source },
                     low_threshold_grams: r.low_threshold_grams,
                     archived: r.archived,
                     updated_at: r.updated_at,
@@ -593,6 +660,8 @@ impl SupabaseClient {
         ace_slot: Option<u8>,
         low_threshold_grams: f64,
         quotas: Vec<(Uuid, f64)>,
+        ace_sku: Option<&str>,
+        source: &str,
     ) -> Result<Uuid> {
         let sess = self.ensure_valid_jwt().await?;
         let url = format!("{}/rest/v1/rpc/create_spool_with_quotas", self.base_url);
@@ -614,6 +683,8 @@ impl SupabaseClient {
                 "p_ace_slot": ace_slot,
                 "p_low_threshold_grams": low_threshold_grams,
                 "p_quotas": quotas_json,
+                "p_ace_sku": ace_sku,
+                "p_source": source,
             }))
             .send()
             .await?;

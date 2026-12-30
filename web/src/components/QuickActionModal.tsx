@@ -9,6 +9,7 @@ interface QuickActionModalProps {
   open: boolean;
   initialTab: "new_spool" | "adjust";
   initialSpool: SpoolRow | null;
+  initialAceSlot?: number | null;
   group: GroupRecord;
   members: GroupMember[];
   spools: SpoolRow[];
@@ -23,6 +24,7 @@ export function QuickActionModal({
   open,
   initialTab,
   initialSpool,
+  initialAceSlot,
   group,
   members,
   spools,
@@ -58,11 +60,12 @@ export function QuickActionModal({
     if (open) {
       setTab(initialTab);
       setError(null);
+      setAceSlot(initialAceSlot ? String(initialAceSlot) : "1");
       setAdjustSpoolId(initialSpool?.id ?? spools.find((s) => !s.archived)?.id ?? "");
       setAdjustUserId(myUserId);
       animateSheetEnter(sheetRef.current);
     }
-  }, [open, initialTab, initialSpool, spools, myUserId]);
+  }, [open, initialTab, initialSpool, initialAceSlot, spools, myUserId]);
 
   if (!open) return null;
 
@@ -91,6 +94,8 @@ export function QuickActionModal({
         p_ace_slot: aceSlot ? Number(aceSlot) : null,
         p_low_threshold_grams: Math.max(0, Number(lowThreshold) || 50),
         p_quotas: quotas,
+        p_ace_sku: null,
+        p_source: "manual",
       });
 
       if (rpcErr) throw new Error(rpcErr.message);
@@ -279,11 +284,11 @@ export function QuickActionModal({
                   onChange={(e) => setAceSlot(e.target.value)}
                   className="w-full rounded-xl bg-[#0D0F12] border border-[#262E3A] px-2 py-2 text-[#E6E9EF]"
                 >
-                  <option value="">No</option>
-                  <option value="1">#1</option>
-                  <option value="2">#2</option>
-                  <option value="3">#3</option>
-                  <option value="4">#4</option>
+                  <option value="">Scaffale</option>
+                  <option value="1">ACE #1</option>
+                  <option value="2">ACE #2</option>
+                  <option value="3">ACE #3</option>
+                  <option value="4">ACE #4</option>
                 </select>
               </label>
             </div>

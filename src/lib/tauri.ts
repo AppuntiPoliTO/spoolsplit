@@ -68,6 +68,11 @@ export const api = {
   fetchCloudPrinters: () => invoke<AnycubicPrinterSummary[]>("fetch_cloud_printers"),
   testAnycubicCloudConnection: () =>
     invoke<CloudDiagnosticReport>("test_anycubic_cloud_connection"),
+  syncAceProNow: () => invoke<BootstrapSnapshot>("sync_ace_pro_now"),
+  mountSpoolToAce: (spoolId: string, aceSlot: number | null) =>
+    invoke<BootstrapSnapshot>("mount_spool_to_ace", { spoolId, aceSlot }),
+  archiveSpool: (spoolId: string, archived: boolean) =>
+    invoke<BootstrapSnapshot>("archive_spool", { spoolId, archived }),
   loadGcodeFile: (path: string) =>
     invoke<BootstrapSnapshot>("load_gcode_file", { path }),
 

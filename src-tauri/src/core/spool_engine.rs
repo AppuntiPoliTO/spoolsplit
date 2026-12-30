@@ -1,10 +1,16 @@
 use super::gcode_parser::GcodeFilamentMap;
+use crate::printer::anycubic_cloud::AceSlotReading;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use uuid::Uuid;
 
 pub const DEFAULT_LOW_THRESHOLD_GRAMS: f64 = 50.0;
+pub const DEFAULT_ACE_SPOOL_GRAMS: f64 = 1000.0;
+
+fn default_manual_source() -> String {
+    "manual".to_string()
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -52,10 +58,34 @@ pub struct Spool {
     pub color_hex: String,
     pub initial_total_grams: f64,
     pub ace_slot: Option<u8>,
+    #[serde(default)]
+    pub last_ace_slot: Option<u8>,
+    #[serde(default)]
+    pub ace_sku: Option<String>,
+    #[serde(default = "default_manual_source")]
+    pub source: String,
     pub low_threshold_grams: f64,
     pub archived: bool,
     pub updated_at: DateTime<Utc>,
     pub quotas: Vec<SpoolQuota>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AceSyncAction {
+    MoveToShelf {
+        spool_id: Uuid,
+    },
+    MountFromShelf {
+        spool_id: Uuid,
+        slot_index: u8,
+    },
+    CreateNewOnSlot {
+        slot_index: u8,
+        name: String,
+        material: String,
+        color_hex: String,
+        sku: Option<String>,
+    },
 }
 
 impl Spool {
@@ -376,6 +406,142 @@ pub fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
+/// Reconciles live ACE Pro slot readings against existing spools without ever resetting quotas.
+/// - Spools removed from an ACE slot that still have remaining filament (> 0.05g) are moved to Shelf (`ace_slot = None`).
+/// - Filaments re-inserted into an ACE slot automatically remount matching non-empty Shelf spools.
+/// - Brand-new filaments create a 1000g (500/500) spool on that ACE slot.
+pub fn reconcile_ace_slots(
+    readings: &[AceSlotReading],
+    existing_spools: &[Spool],
+) -> Vec<AceSyncAction> {
+    let mut actions = Vec::new();
+    let mut claimed_shelf_ids: HashSet<Uuid> = HashSet::new();
+    let mut vacated_ids: HashSet<Uuid> = HashSet::new();
+
+    // Pass 1: Detach spools from slots that are now empty or loaded with a different filament
+    for reading in readings {
+        if !(1..=4).contains(&reading.slot_index) {
+            continue;
+        }
+        let current = existing_spools
+            .iter()
+            .find(|s| !s.archived && s.ace_slot == Some(reading.slot_index));
+
+        if let Some(spool) = current {
+            let still_matches = reading.loaded && spool_matches_reading(spool, reading);
+            if !still_matches && spool.total_remaining_grams() > 0.05 {
+                vacated_ids.insert(spool.id);
+                actions.push(AceSyncAction::MoveToShelf { spool_id: spool.id });
+            }
+        }
+    }
+
+    // Pass 2: For loaded slots not already occupied by a matching spool, remount from Shelf or create new
+    for reading in readings {
+        if !reading.loaded || !(1..=4).contains(&reading.slot_index) {
+            continue;
+        }
+        let current_matches = existing_spools.iter().any(|s| {
+            !s.archived
+                && !vacated_ids.contains(&s.id)
+                && s.ace_slot == Some(reading.slot_index)
+                && spool_matches_reading(s, reading)
+        });
+        if current_matches {
+            continue;
+        }
+
+        // Look in Shelf (unmounted spools OR spools just moved to Shelf in Pass 1) with remaining filament > 0
+        let mut shelf_candidates: Vec<&Spool> = existing_spools
+            .iter()
+            .filter(|s| {
+                !s.archived
+                    && !claimed_shelf_ids.contains(&s.id)
+                    && (s.ace_slot.is_none() || vacated_ids.contains(&s.id))
+                    && s.total_remaining_grams() > 0.05
+                    && spool_matches_reading(s, reading)
+            })
+            .collect();
+
+        // Prefer exact SKU match first, then same last_ace_slot, then newest updated_at
+        shelf_candidates.sort_by_key(|s| {
+            let sku_score = match (&s.ace_sku, &reading.sku) {
+                (Some(a), Some(b)) if !a.is_empty() && a.eq_ignore_ascii_case(b) => 0u8,
+                _ => 1u8,
+            };
+            let slot_score = if s.last_ace_slot == Some(reading.slot_index) {
+                0u8
+            } else {
+                1u8
+            };
+            (sku_score, slot_score, std::cmp::Reverse(s.updated_at))
+        });
+
+        if let Some(best) = shelf_candidates.first() {
+            claimed_shelf_ids.insert(best.id);
+            actions.push(AceSyncAction::MountFromShelf {
+                spool_id: best.id,
+                slot_index: reading.slot_index,
+            });
+        } else {
+            let mat = if reading.material.trim().is_empty() {
+                "PLA".to_string()
+            } else {
+                reading.material.trim().to_string()
+            };
+            actions.push(AceSyncAction::CreateNewOnSlot {
+                slot_index: reading.slot_index,
+                name: format!("ACE #{} · {}", reading.slot_index, mat),
+                material: mat,
+                color_hex: reading.color_hex.clone(),
+                sku: reading.sku.clone(),
+            });
+        }
+    }
+
+    actions
+}
+
+fn spool_matches_reading(spool: &Spool, reading: &AceSlotReading) -> bool {
+    if let (Some(a), Some(b)) = (&spool.ace_sku, &reading.sku) {
+        if !a.trim().is_empty() && !b.trim().is_empty() {
+            return a.trim().eq_ignore_ascii_case(b.trim());
+        }
+    }
+    let mat_eq = spool
+        .material
+        .trim()
+        .eq_ignore_ascii_case(reading.material.trim());
+    if !mat_eq {
+        return false;
+    }
+    color_distance(&spool.color_hex, &reading.color_hex) <= 42.0
+}
+
+fn color_distance(hex_a: &str, hex_b: &str) -> f64 {
+    let Some((r1, g1, b1)) = parse_hex_rgb(hex_a) else {
+        return 999.0;
+    };
+    let Some((r2, g2, b2)) = parse_hex_rgb(hex_b) else {
+        return 999.0;
+    };
+    let dr = (r1 as f64) - (r2 as f64);
+    let dg = (g1 as f64) - (g2 as f64);
+    let db = (b1 as f64) - (b2 as f64);
+    (dr * dr + dg * dg + db * db).sqrt()
+}
+
+fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
+    let clean = hex.trim().strip_prefix('#')?;
+    if clean.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&clean[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&clean[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&clean[4..6], 16).ok()?;
+    Some((r, g, b))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -390,6 +556,9 @@ mod tests {
             color_hex: "#111827".to_string(),
             initial_total_grams: 1000.0,
             ace_slot: Some(ace_slot),
+            last_ace_slot: Some(ace_slot),
+            ace_sku: None,
+            source: "manual".to_string(),
             low_threshold_grams: 50.0,
             archived: false,
             updated_at: Utc::now(),
@@ -519,5 +688,68 @@ mod tests {
         assert_eq!(alerts.len(), 1);
         assert_eq!(alerts[0].spool_id, low.id);
         assert_eq!(alerts[0].remaining_grams, 42.5);
+    }
+
+    #[test]
+    fn ace_reconciliation_auto_creates_moves_to_shelf_and_remounts_without_losing_grams() {
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+
+        // 1. Fresh ACE Pro with 2 loaded slots -> auto-creates 2 spools
+        let initial_readings = vec![
+            AceSlotReading {
+                slot_index: 1,
+                loaded: true,
+                material: "PLA+".to_string(),
+                color_hex: "#111827".to_string(),
+                sku: Some("SKU-BLK".to_string()),
+            },
+            AceSlotReading {
+                slot_index: 2,
+                loaded: true,
+                material: "PETG".to_string(),
+                color_hex: "#F97316".to_string(),
+                sku: None,
+            },
+        ];
+        let actions = reconcile_ace_slots(&initial_readings, &[]);
+        assert_eq!(actions.len(), 2);
+        assert!(matches!(actions[0], AceSyncAction::CreateNewOnSlot { slot_index: 1, .. }));
+        assert!(matches!(actions[1], AceSyncAction::CreateNewOnSlot { slot_index: 2, .. }));
+
+        // 2. Spool 1 has 320g + 500g remaining; user removes it from Slot 1 -> moves to Shelf (never deleted!)
+        let spool1 = sample_spool(a, b, 320.0, 500.0, 1);
+        let removed_readings = vec![AceSlotReading {
+            slot_index: 1,
+            loaded: false,
+            material: "PLA".to_string(),
+            color_hex: "#000000".to_string(),
+            sku: None,
+        }];
+        let remove_actions = reconcile_ace_slots(&removed_readings, std::slice::from_ref(&spool1));
+        assert_eq!(
+            remove_actions,
+            vec![AceSyncAction::MoveToShelf { spool_id: spool1.id }]
+        );
+
+        // 3. Spool is now on Shelf (ace_slot = None, 320g + 500g intact); user puts it back into Slot 3 -> remounts!
+        let mut shelf_spool = spool1.clone();
+        shelf_spool.ace_slot = None;
+        shelf_spool.last_ace_slot = Some(1);
+        let remount_readings = vec![AceSlotReading {
+            slot_index: 3,
+            loaded: true,
+            material: "PLA+".to_string(),
+            color_hex: "#121928".to_string(),
+            sku: None,
+        }];
+        let remount_actions = reconcile_ace_slots(&remount_readings, &[shelf_spool.clone()]);
+        assert_eq!(
+            remount_actions,
+            vec![AceSyncAction::MountFromShelf {
+                spool_id: shelf_spool.id,
+                slot_index: 3
+            }]
+        );
     }
 }

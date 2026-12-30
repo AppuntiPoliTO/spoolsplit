@@ -1,4 +1,3 @@
-import { argon2id } from "hash-wasm";
 import type { PrintLogPayload } from "../types";
 
 // Exact match with src-tauri/src/core/crypto.rs:
@@ -56,6 +55,7 @@ export async function deriveGroupKey(
     throw new Error("Salt KDF non valido");
   }
 
+  const { argon2id } = await import("hash-wasm");
   const rawKey = await argon2id({
     password: new TextEncoder().encode(passphrase),
     salt,

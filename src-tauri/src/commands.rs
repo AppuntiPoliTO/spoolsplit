@@ -248,6 +248,8 @@ pub async fn create_spool(
         ace_slot,
         low_threshold_grams,
         quotas,
+        None,
+        "manual",
     )
     .await
     .map_err(|e| e.to_string())?;
@@ -480,10 +482,18 @@ pub async fn save_anycubic_cloud_config(
 
     *state.active_group.write().await = Some(updated_group);
 
-    // Try refreshing printer list with the configured token
+    // Try refreshing printer list & ACE Pro spools immediately with the configured token
     if let Ok(client) = state.build_cloud_client().await {
-        if let Ok((printers, _)) = client.fetch_printers().await {
+        if let Ok((telemetry, printers, _)) = client.poll_once().await {
             *state.cloud_printers.write().await = printers;
+            let _ = state
+                .apply_ace_and_printer_sync(
+                    &group.id,
+                    &telemetry.printer_name,
+                    telemetry.printer_online,
+                    &telemetry.ace_slots,
+                )
+                .await;
         }
     }
 
@@ -512,10 +522,120 @@ pub async fn test_anycubic_cloud_connection(
     let report = client.test_connection().await;
     if !report.printers.is_empty() {
         *state.cloud_printers.write().await = report.printers.clone();
+        if let Some(group) = state.active_group.read().await.clone() {
+            let selected = group.selected_printer_id.as_deref();
+            if let Some(p) = selected
+                .and_then(|id| report.printers.iter().find(|x| x.id == id))
+                .or_else(|| report.printers.first())
+            {
+                let _ = state
+                    .apply_ace_and_printer_sync(&group.id, &p.name, p.online, &p.ace_slots)
+                    .await;
+            }
+        }
     }
     let snap = state.snapshot().await;
     let _ = app.emit("state:updated", &snap);
     Ok(report)
+}
+
+#[tauri::command]
+pub async fn sync_ace_pro_now(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<BootstrapSnapshot, String> {
+    let group = state
+        .active_group
+        .read()
+        .await
+        .clone()
+        .ok_or_else(|| "Nessun gruppo attivo".to_string())?;
+    let client = state.build_cloud_client().await.map_err(|e| e.to_string())?;
+    let (telemetry, printers, _) = client.poll_once().await.map_err(|e| e.to_string())?;
+    *state.cloud_printers.write().await = printers;
+
+    state
+        .apply_ace_and_printer_sync(
+            &group.id,
+            &telemetry.printer_name,
+            telemetry.printer_online,
+            &telemetry.ace_slots,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let snap = state.snapshot().await;
+    let _ = app.emit("state:updated", &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn mount_spool_to_ace(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    spool_id: Uuid,
+    ace_slot: Option<u8>,
+) -> Result<BootstrapSnapshot, String> {
+    let group = state
+        .active_group
+        .read()
+        .await
+        .clone()
+        .ok_or_else(|| "Nessun gruppo attivo".to_string())?;
+    let supa = state.supabase.read().await.clone();
+    supa.move_spool_slot(spool_id, ace_slot)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    state
+        .sync_from_remote(group.id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let _ = state.recompute_pre_print_warnings().await;
+    let snap = state.snapshot().await;
+    let _ = app.emit("state:updated", &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn archive_spool(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    spool_id: Uuid,
+    archived: bool,
+) -> Result<BootstrapSnapshot, String> {
+    let group = state
+        .active_group
+        .read()
+        .await
+        .clone()
+        .ok_or_else(|| "Nessun gruppo attivo".to_string())?;
+    let spools = state.spools.read().await.clone();
+    let target = spools
+        .into_iter()
+        .find(|s| s.id == spool_id)
+        .ok_or_else(|| "Bobina non trovata".to_string())?;
+
+    let supa = state.supabase.read().await.clone();
+    if archived && target.ace_slot.is_some() {
+        let _ = supa.move_spool_slot(spool_id, None).await;
+    }
+    supa.update_spool_slot_and_threshold(
+        spool_id,
+        if archived { None } else { target.ace_slot },
+        target.low_threshold_grams,
+        archived,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    state
+        .sync_from_remote(group.id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let snap = state.snapshot().await;
+    let _ = app.emit("state:updated", &snap);
+    Ok(snap)
 }
 
 #[tauri::command]
