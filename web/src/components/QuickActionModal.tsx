@@ -37,16 +37,14 @@ export function QuickActionModal({
   const sheetRef = useRef<HTMLDivElement>(null);
   const [tab, setTab] = useState<"new_spool" | "adjust">(initialTab);
 
-  // New spool state
   const [name, setName] = useState("");
   const [material, setMaterial] = useState("PLA+");
-  const [colorHex, setColorHex] = useState("#F97316");
+  const [colorHex, setColorHex] = useState("#FF5C1B");
   const [totalGrams, setTotalGrams] = useState("1000");
   const [myHalf, setMyHalf] = useState("500");
   const [aceSlot, setAceSlot] = useState("1");
   const [lowThreshold, setLowThreshold] = useState("50");
 
-  // Manual adjust state
   const [adjustSpoolId, setAdjustSpoolId] = useState<string>("");
   const [adjustUserId, setAdjustUserId] = useState<string>(myUserId);
   const [adjustGrams, setAdjustGrams] = useState("");
@@ -181,18 +179,20 @@ export function QuickActionModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/70 flex items-end sm:items-center justify-center p-0 sm:p-4">
+    <div className="fixed inset-0 z-50 bg-black/75 flex items-end sm:items-center justify-center p-0 sm:p-4">
       <div
         ref={sheetRef}
-        className="w-full sm:max-w-md rounded-t-2xl sm:rounded-2xl border border-[#262E3A] bg-[#14181E] p-4 space-y-3.5 pb-safe"
+        className="w-full sm:max-w-md rounded-t-2xl sm:rounded-2xl border border-[#2E2A26] bg-[#181614] p-4 space-y-3.5 pb-safe"
       >
         <div className="flex items-center justify-between">
-          <div className="inline-flex rounded-xl bg-[#0D0F12] p-0.5 border border-[#262E3A]">
+          <div className="inline-flex rounded-xl bg-[#0C0B0A] p-0.5 border border-[#2E2A26]">
             <button
               type="button"
               onClick={() => setTab("new_spool")}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer ${
-                tab === "new_spool" ? "bg-[#F97316] text-[#0D0F12]" : "text-[#94A3B8]"
+              className={`tactile-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer ${
+                tab === "new_spool"
+                  ? "bg-[#FF5C1B] text-[#11100F] font-semibold"
+                  : "text-[#A8A095]"
               }`}
             >
               <Plus className="w-3.5 h-3.5" /> Nuova bobina
@@ -200,8 +200,10 @@ export function QuickActionModal({
             <button
               type="button"
               onClick={() => setTab("adjust")}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer ${
-                tab === "adjust" ? "bg-[#F97316] text-[#0D0F12]" : "text-[#94A3B8]"
+              className={`tactile-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer ${
+                tab === "adjust"
+                  ? "bg-[#FF5C1B] text-[#11100F] font-semibold"
+                  : "text-[#A8A095]"
               }`}
             >
               <SlidersHorizontal className="w-3.5 h-3.5" /> Rettifica grammi
@@ -210,7 +212,7 @@ export function QuickActionModal({
           <button
             type="button"
             onClick={onClose}
-            className="p-1.5 rounded-lg text-[#94A3B8] hover:text-[#E6E9EF] cursor-pointer"
+            className="tactile-btn p-1.5 rounded-lg text-[#A8A095] hover:text-[#F3EFEA] cursor-pointer"
             aria-label="Chiudi"
           >
             <X className="w-4 h-4" />
@@ -221,40 +223,40 @@ export function QuickActionModal({
           <form onSubmit={handleCreateSpool} className="space-y-3 text-xs">
             <div className="grid grid-cols-2 gap-2.5">
               <label className="space-y-1">
-                <span className="text-[#94A3B8]">Nome bobina</span>
+                <span className="text-[#A8A095]">Nome bobina</span>
                 <input
                   type="text"
                   required
                   placeholder="es. PLA+ Verde"
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  className="w-full rounded-xl bg-[#0D0F12] border border-[#262E3A] px-2.5 py-2 text-[#E6E9EF]"
+                  className="w-full rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-2.5 py-2 text-[#F3EFEA]"
                 />
               </label>
               <label className="space-y-1">
-                <span className="text-[#94A3B8]">Materiale</span>
+                <span className="text-[#A8A095]">Materiale</span>
                 <input
                   type="text"
                   required
                   value={material}
                   onChange={(e) => setMaterial(e.target.value)}
-                  className="w-full rounded-xl bg-[#0D0F12] border border-[#262E3A] px-2.5 py-2 text-[#E6E9EF]"
+                  className="w-full rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-2.5 py-2 text-[#F3EFEA]"
                 />
               </label>
             </div>
 
             <div className="grid grid-cols-4 gap-2">
               <label className="space-y-1">
-                <span className="text-[#94A3B8]">Colore</span>
+                <span className="text-[#A8A095]">Colore</span>
                 <input
                   type="color"
                   value={colorHex}
                   onChange={(e) => setColorHex(e.target.value)}
-                  className="w-full h-9 rounded-xl bg-[#0D0F12] border border-[#262E3A] p-0.5 cursor-pointer"
+                  className="w-full h-9 rounded-xl bg-[#0C0B0A] border border-[#2E2A26] p-0.5 cursor-pointer"
                 />
               </label>
               <label className="space-y-1">
-                <span className="text-[#94A3B8]">Totale (g)</span>
+                <span className="text-[#A8A095]">Totale (g)</span>
                 <input
                   type="number"
                   min={10}
@@ -264,25 +266,25 @@ export function QuickActionModal({
                     const n = Number(e.target.value);
                     if (Number.isFinite(n)) setMyHalf(String(Math.round(n / 2)));
                   }}
-                  className="w-full rounded-xl bg-[#0D0F12] border border-[#262E3A] px-2.5 py-2 text-[#E6E9EF] tabular-nums"
+                  className="w-full rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-2.5 py-2 font-mono text-[#F3EFEA] tabular-nums"
                 />
               </label>
               <label className="space-y-1">
-                <span className="text-[#94A3B8]">Tua (g)</span>
+                <span className="text-[#A8A095]">Tua (g)</span>
                 <input
                   type="number"
                   min={0}
                   value={myHalf}
                   onChange={(e) => setMyHalf(e.target.value)}
-                  className="w-full rounded-xl bg-[#0D0F12] border border-[#262E3A] px-2.5 py-2 text-[#E6E9EF] tabular-nums"
+                  className="w-full rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-2.5 py-2 font-mono text-[#F3EFEA] tabular-nums"
                 />
               </label>
               <label className="space-y-1">
-                <span className="text-[#94A3B8]">ACE Pro</span>
+                <span className="text-[#A8A095]">ACE Pro</span>
                 <select
                   value={aceSlot}
                   onChange={(e) => setAceSlot(e.target.value)}
-                  className="w-full rounded-xl bg-[#0D0F12] border border-[#262E3A] px-2 py-2 text-[#E6E9EF]"
+                  className="w-full rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-2 py-2 text-[#F3EFEA]"
                 >
                   <option value="">Scaffale</option>
                   <option value="1">ACE #1</option>
@@ -294,20 +296,20 @@ export function QuickActionModal({
             </div>
 
             <label className="block space-y-1">
-              <span className="text-[#94A3B8]">Soglia avviso critico (g)</span>
+              <span className="text-[#A8A095]">Soglia avviso critico (g)</span>
               <input
                 type="number"
                 min={0}
                 value={lowThreshold}
                 onChange={(e) => setLowThreshold(e.target.value)}
-                className="w-28 rounded-xl bg-[#0D0F12] border border-[#262E3A] px-2.5 py-2 text-[#E6E9EF] tabular-nums"
+                className="w-28 rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-2.5 py-2 font-mono text-[#F3EFEA] tabular-nums"
               />
             </label>
 
             <button
               type="submit"
               disabled={busy}
-              className="w-full py-2.5 rounded-xl bg-[#F97316] hover:bg-[#EA580C] disabled:opacity-50 text-sm font-semibold text-[#0D0F12] cursor-pointer"
+              className="tactile-btn w-full py-2.5 rounded-xl bg-[#FF5C1B] hover:bg-[#E54D10] disabled:opacity-50 text-sm font-semibold text-[#11100F] cursor-pointer"
             >
               {busy ? "Creazione..." : "Crea bobina condivisa"}
             </button>
@@ -315,11 +317,11 @@ export function QuickActionModal({
         ) : (
           <form onSubmit={handleAdjust} className="space-y-3 text-xs">
             <label className="block space-y-1">
-              <span className="text-[#94A3B8]">Bobina</span>
+              <span className="text-[#A8A095]">Bobina</span>
               <select
                 value={adjustSpoolId}
                 onChange={(e) => setAdjustSpoolId(e.target.value)}
-                className="w-full rounded-xl bg-[#0D0F12] border border-[#262E3A] px-2.5 py-2 text-[#E6E9EF]"
+                className="w-full rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-2.5 py-2 text-[#F3EFEA]"
               >
                 {spools
                   .filter((s) => !s.archived)
@@ -333,11 +335,11 @@ export function QuickActionModal({
 
             <div className="grid grid-cols-2 gap-2.5">
               <label className="space-y-1">
-                <span className="text-[#94A3B8]">Quota di</span>
+                <span className="text-[#A8A095]">Quota di</span>
                 <select
                   value={adjustUserId}
                   onChange={(e) => setAdjustUserId(e.target.value)}
-                  className="w-full rounded-xl bg-[#0D0F12] border border-[#262E3A] px-2.5 py-2 text-[#E6E9EF]"
+                  className="w-full rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-2.5 py-2 text-[#F3EFEA]"
                 >
                   {members.map((m) => (
                     <option key={m.user_id} value={m.user_id}>
@@ -348,7 +350,7 @@ export function QuickActionModal({
               </label>
 
               <label className="space-y-1">
-                <span className="text-[#94A3B8]">Grammi da scalare</span>
+                <span className="text-[#A8A095]">Grammi da scalare</span>
                 <input
                   type="number"
                   step="0.5"
@@ -356,32 +358,34 @@ export function QuickActionModal({
                   placeholder="es. 12 o -5"
                   value={adjustGrams}
                   onChange={(e) => setAdjustGrams(e.target.value)}
-                  className="w-full rounded-xl bg-[#0D0F12] border border-[#262E3A] px-2.5 py-2 text-[#E6E9EF] tabular-nums"
+                  className="w-full rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-2.5 py-2 font-mono text-[#F3EFEA] tabular-nums"
                 />
               </label>
             </div>
 
             <label className="block space-y-1">
-              <span className="text-[#94A3B8]">Nota (cifrata E2EE)</span>
+              <span className="text-[#A8A095]">Nota (cifrata E2EE)</span>
               <input
                 type="text"
                 placeholder="es. Pesata bilancia / scarto spurgo"
                 value={adjustNotes}
                 onChange={(e) => setAdjustNotes(e.target.value)}
-                className="w-full rounded-xl bg-[#0D0F12] border border-[#262E3A] px-2.5 py-2 text-[#E6E9EF]"
+                className="w-full rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-2.5 py-2 text-[#F3EFEA]"
               />
             </label>
 
             {!groupKey && (
               <label className="block space-y-1">
-                <span className="text-[#94A3B8]">Passphrase condivisa (per cifrare il log)</span>
+                <span className="text-[#A8A095]">
+                  Passphrase condivisa (per cifrare il log)
+                </span>
                 <input
                   type="password"
                   required
                   value={inlinePassphrase}
                   onChange={(e) => setInlinePassphrase(e.target.value)}
                   placeholder="Passphrase del gruppo"
-                  className="w-full rounded-xl bg-[#0D0F12] border border-[#262E3A] px-2.5 py-2 text-[#E6E9EF]"
+                  className="w-full rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-2.5 py-2 text-[#F3EFEA]"
                 />
               </label>
             )}
@@ -389,7 +393,7 @@ export function QuickActionModal({
             <button
               type="submit"
               disabled={busy}
-              className="w-full py-2.5 rounded-xl bg-[#F97316] hover:bg-[#EA580C] disabled:opacity-50 text-sm font-semibold text-[#0D0F12] cursor-pointer"
+              className="tactile-btn w-full py-2.5 rounded-xl bg-[#FF5C1B] hover:bg-[#E54D10] disabled:opacity-50 text-sm font-semibold text-[#11100F] cursor-pointer"
             >
               {busy ? "Salvataggio..." : "Registra rettifica cifrata"}
             </button>
@@ -397,7 +401,7 @@ export function QuickActionModal({
         )}
 
         {error && (
-          <p className="rounded-xl border border-[#EF4444]/40 bg-[#EF4444]/10 p-2.5 text-xs text-[#FECACA]">
+          <p className="rounded-xl border border-[#F04438]/40 bg-[#F04438]/10 p-2.5 text-xs text-[#FECACA]">
             {error}
           </p>
         )}

@@ -61,33 +61,57 @@ export function LoginView() {
   };
 
   return (
-    <div className="min-h-screen bg-[#0D0F12] text-[#E6E9EF] flex items-center justify-center p-4">
+    <div className="min-h-screen bg-[#11100F] text-[#F3EFEA] flex items-center justify-center p-4">
       <div className="w-full max-w-sm space-y-5">
         <div className="flex items-center gap-3">
-          <img
-            src="./icons/icon-192.png"
-            alt="SpoolSplit"
-            className="w-10 h-10 rounded-xl border border-[#262E3A]"
-          />
+          <svg viewBox="0 0 40 40" className="w-10 h-10 shrink-0" aria-hidden="true">
+            <rect
+              x="1"
+              y="1"
+              width="38"
+              height="38"
+              rx="10"
+              fill="#181614"
+              stroke="#2E2A26"
+              strokeWidth="1.5"
+            />
+            <path
+              d="M 20 30 A 10 10 0 0 1 20 10"
+              fill="none"
+              stroke="#FF5C1B"
+              strokeWidth="3.2"
+              strokeLinecap="round"
+            />
+            <path
+              d="M 20 30 A 10 10 0 0 0 20 10"
+              fill="none"
+              stroke="#5BC0EB"
+              strokeWidth="3.2"
+              strokeLinecap="round"
+            />
+            <circle cx="20" cy="20" r="3" fill="#F3EFEA" />
+          </svg>
           <div>
-            <h1 className="text-lg font-semibold tracking-tight text-[#E6E9EF]">SpoolSplit</h1>
-            <p className="text-xs text-[#94A3B8]">Controllo rapido bobine e stampe Kobra 3</p>
+            <h1 className="text-lg font-semibold tracking-tight text-[#F3EFEA]">SpoolSplit</h1>
+            <p className="text-xs text-[#A8A095]">Controllo rapido bobine e stampe Kobra 3</p>
           </div>
         </div>
 
         <form
           onSubmit={handleSubmit}
-          className="rounded-2xl border border-[#262E3A] bg-[#14181E] p-4 space-y-3.5"
+          className="rounded-2xl border border-[#2E2A26] bg-[#181614] p-4 space-y-3.5"
         >
-          <div className="grid grid-cols-2 rounded-xl bg-[#0D0F12] p-0.5 border border-[#262E3A]">
+          <div className="grid grid-cols-2 rounded-xl bg-[#0C0B0A] p-0.5 border border-[#2E2A26]">
             <button
               type="button"
               onClick={() => {
                 setMode("signin");
                 setError(null);
               }}
-              className={`py-1.5 rounded-lg text-xs font-medium cursor-pointer ${
-                mode === "signin" ? "bg-[#1B2129] text-[#E6E9EF]" : "text-[#94A3B8]"
+              className={`tactile-btn py-1.5 rounded-lg text-xs font-medium cursor-pointer ${
+                mode === "signin"
+                  ? "bg-[#1E1B18] text-[#F3EFEA] border border-[#433D37]"
+                  : "text-[#A8A095] border border-transparent"
               }`}
             >
               Accedi
@@ -98,22 +122,24 @@ export function LoginView() {
                 setMode("signup");
                 setError(null);
               }}
-              className={`py-1.5 rounded-lg text-xs font-medium cursor-pointer ${
-                mode === "signup" ? "bg-[#1B2129] text-[#E6E9EF]" : "text-[#94A3B8]"
+              className={`tactile-btn py-1.5 rounded-lg text-xs font-medium cursor-pointer ${
+                mode === "signup"
+                  ? "bg-[#1E1B18] text-[#F3EFEA] border border-[#433D37]"
+                  : "text-[#A8A095] border border-transparent"
               }`}
             >
               Registrati
             </button>
           </div>
 
-          <p className="text-xs text-[#94A3B8] leading-relaxed">
+          <p className="text-xs text-[#A8A095] leading-relaxed">
             {mode === "signin"
               ? "Usa la stessa email e password dell'app desktop SpoolSplit."
               : "Crea il tuo account personale per dividere le bobine con il tuo amico."}
           </p>
 
           <label className="block space-y-1">
-            <span className="text-xs text-[#CBD5E1]">Email</span>
+            <span className="text-xs text-[#E6DFD6]">Email</span>
             <input
               type="email"
               required
@@ -121,12 +147,12 @@ export function LoginView() {
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               placeholder="nome@esempio.it"
-              className="w-full rounded-xl bg-[#0D0F12] border border-[#262E3A] px-3 py-2.5 text-sm text-[#E6E9EF] focus:outline-none focus:border-[#F97316]"
+              className="w-full rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-3 py-2.5 text-sm text-[#F3EFEA]"
             />
           </label>
 
           <label className="block space-y-1">
-            <span className="text-xs text-[#CBD5E1]">Password</span>
+            <span className="text-xs text-[#E6DFD6]">Password</span>
             <input
               type="password"
               required
@@ -135,40 +161,36 @@ export function LoginView() {
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               placeholder="••••••••"
-              className="w-full rounded-xl bg-[#0D0F12] border border-[#262E3A] px-3 py-2.5 text-sm text-[#E6E9EF] focus:outline-none focus:border-[#F97316]"
+              className="w-full rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-3 py-2.5 text-sm text-[#F3EFEA]"
             />
           </label>
 
           <button
             type="submit"
             disabled={busy}
-            className="w-full py-2.5 rounded-xl bg-[#F97316] hover:bg-[#EA580C] active:bg-[#C2410C] disabled:opacity-50 text-sm font-semibold text-[#0D0F12] flex items-center justify-center gap-2 cursor-pointer"
+            className="tactile-btn w-full py-2.5 rounded-xl bg-[#FF5C1B] hover:bg-[#E54D10] disabled:opacity-50 text-sm font-semibold text-[#11100F] flex items-center justify-center gap-2 cursor-pointer"
           >
             {mode === "signin" ? (
               <LogIn className="w-4 h-4" />
             ) : (
               <UserPlus className="w-4 h-4" />
             )}
-            {busy
-              ? "Attendere..."
-              : mode === "signin"
-                ? "Accedi"
-                : "Crea account"}
+            {busy ? "Attendere..." : mode === "signin" ? "Accedi" : "Crea account"}
           </button>
 
           {error && (
-            <div className="rounded-xl border border-[#EF4444]/40 bg-[#EF4444]/10 p-2.5 text-xs text-[#FECACA]">
+            <div className="rounded-xl border border-[#F04438]/40 bg-[#F04438]/10 p-2.5 text-xs text-[#FECACA]">
               {error}
             </div>
           )}
           {info && (
-            <div className="rounded-xl border border-[#22C55E]/40 bg-[#22C55E]/10 p-2.5 text-xs text-[#86EFAC]">
+            <div className="rounded-xl border border-[#34D399]/40 bg-[#34D399]/10 p-2.5 text-xs text-[#6EE7B7]">
               {info}
             </div>
           )}
         </form>
 
-        <p className="flex items-center justify-center gap-1.5 text-[11px] text-[#64748B]">
+        <p className="flex items-center justify-center gap-1.5 text-[11px] text-[#787168]">
           <Lock className="w-3 h-3" />
           Protetto da Supabase Auth e Row Level Security
         </p>

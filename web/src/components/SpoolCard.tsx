@@ -8,12 +8,15 @@ import {
 } from "lucide-react";
 import { animate } from "animejs";
 import type { GroupMember, SpoolRow } from "../types";
-import { animateBarWidth, prefersReducedMotion } from "../lib/motion";
+import { animateScaleX, prefersReducedMotion } from "../lib/motion";
+import { AnimatedGrams } from "./AnimatedGrams";
+import { SpoolDial } from "./SpoolDial";
 
 interface SpoolCardProps {
   spool: SpoolRow;
   members: GroupMember[];
   myUserId: string;
+  isPrintingSlot?: boolean;
   onQuickAdjust: (spool: SpoolRow) => void;
   onMoveSlot: (spoolId: string, newAceSlot: number | null) => Promise<void>;
   onArchive: (spoolId: string) => Promise<void>;
@@ -23,6 +26,7 @@ export function SpoolCard({
   spool,
   members,
   myUserId,
+  isPrintingSlot = false,
   onQuickAdjust,
   onMoveSlot,
   onArchive,
@@ -30,9 +34,11 @@ export function SpoolCard({
   const myBarRef = useRef<HTMLDivElement>(null);
   const partnerBarRef = useRef<HTMLDivElement>(null);
   const pulseRef = useRef<HTMLSpanElement>(null);
+
   const [mountTarget, setMountTarget] = useState<string>(
     String(spool.last_ace_slot ?? 1),
   );
+  const [confirmArchive, setConfirmArchive] = useState(false);
   const [busy, setBusy] = useState(false);
 
   const myQuota = spool.spool_quotas.find((q) => q.user_id === myUserId);
@@ -45,33 +51,38 @@ export function SpoolCard({
 
   const myRemaining = Number(myQuota?.remaining_grams ?? 0);
   const myInitial = Number(myQuota?.initial_grams ?? 0);
-  const myPct = myInitial > 0 ? Math.max(0, Math.min(100, (myRemaining / myInitial) * 100)) : 0;
+  const myPct =
+    myInitial > 0 ? Math.max(0, Math.min(100, (myRemaining / myInitial) * 100)) : 0;
 
   const partnerRemaining = Number(partnerQuota?.remaining_grams ?? 0);
   const partnerInitial = Number(partnerQuota?.initial_grams ?? 0);
   const partnerPct =
-    partnerInitial > 0 ? Math.max(0, Math.min(100, (partnerRemaining / partnerInitial) * 100)) : 0;
+    partnerInitial > 0
+      ? Math.max(0, Math.min(100, (partnerRemaining / partnerInitial) * 100))
+      : 0;
 
   const totalRemaining = spool.spool_quotas.reduce(
     (sum, q) => sum + Number(q.remaining_grams),
     0,
   );
+  const totalInitial = Number(spool.initial_total_grams ?? 0);
+  const totalPct =
+    totalInitial > 0 ? Math.max(0, Math.min(100, (totalRemaining / totalInitial) * 100)) : 0;
 
   const threshold = Number(spool.low_threshold_grams ?? 50);
   const isCritical = myQuota !== undefined && myRemaining <= threshold;
   const isWarning = !isCritical && myQuota !== undefined && myRemaining < 100;
 
   useEffect(() => {
-    animateBarWidth(myBarRef.current, myPct);
-    animateBarWidth(partnerBarRef.current, partnerPct);
+    animateScaleX(myBarRef.current, myPct);
+    animateScaleX(partnerBarRef.current, partnerPct);
   }, [myPct, partnerPct]);
 
   useEffect(() => {
     if (!isCritical || !pulseRef.current || prefersReducedMotion()) return;
     const anim = animate(pulseRef.current, {
-      scale: [1, 1.04, 1],
-      opacity: [0.9, 1, 0.9],
-      duration: 1300,
+      opacity: [0.75, 1, 0.75],
+      duration: 1400,
       loop: true,
       ease: "inOutSine",
     });
@@ -80,135 +91,167 @@ export function SpoolCard({
     };
   }, [isCritical]);
 
+  useEffect(() => {
+    if (!confirmArchive) return;
+    const t = setTimeout(() => setConfirmArchive(false), 3000);
+    return () => clearTimeout(t);
+  }, [confirmArchive]);
+
   const borderClass = isCritical
-    ? "border-[#EF4444]/70"
+    ? "border-[#F04438]/65"
     : isWarning
-      ? "border-[#F59E0B]/60"
-      : "border-[#262E3A]";
+      ? "border-[#E0A44B]/60"
+      : "border-[#2E2A26]";
+
+  const handleArchiveClick = async () => {
+    if (!confirmArchive) {
+      setConfirmArchive(true);
+      return;
+    }
+    setBusy(true);
+    try {
+      await onArchive(spool.id);
+    } finally {
+      setBusy(false);
+      setConfirmArchive(false);
+    }
+  };
 
   return (
-    <article className={`rounded-2xl border ${borderClass} bg-[#1B2129] p-3.5 space-y-3`}>
+    <article
+      className={`tactile-card rounded-2xl border ${borderClass} bg-[#1E1B18] p-3.5 space-y-3`}
+    >
       <div className="flex items-start justify-between gap-2">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <span
-            className="w-6 h-6 rounded-full border border-white/20 shrink-0"
-            style={{ backgroundColor: spool.color_hex }}
-            aria-hidden="true"
-          />
-          <div className="min-w-0">
-            <h3 className="text-sm font-semibold text-[#E6E9EF] truncate">{spool.name}</h3>
-            <p className="text-xs text-[#94A3B8] tabular-nums">
-              {spool.material} · Totale fisico{" "}
-              <strong className="text-[#E6E9EF]">{totalRemaining.toFixed(1)}g</strong> /{" "}
-              {Number(spool.initial_total_grams).toFixed(0)}g
-            </p>
+        <div className="min-w-0">
+          <div className="flex items-center gap-2">
+            {spool.ace_slot !== null ? (
+              <span className="px-2 py-0.5 rounded-md font-mono text-[11px] font-semibold bg-[#FF5C1B]/15 border border-[#FF5C1B]/45 text-[#FF8A5C] tabular-nums shrink-0">
+                ACE 0{spool.ace_slot}
+              </span>
+            ) : spool.last_ace_slot ? (
+              <span className="px-2 py-0.5 rounded-md font-mono text-[11px] bg-[#11100F] border border-[#2E2A26] text-[#A8A095] tabular-nums shrink-0">
+                Ex ACE 0{spool.last_ace_slot}
+              </span>
+            ) : null}
+            <h3 className="text-sm font-semibold text-[#F3EFEA] truncate">{spool.name}</h3>
           </div>
+          <p className="text-[11px] text-[#A8A095] mt-1 font-mono tabular-nums">
+            {spool.material} · Fisica{" "}
+            <strong className="text-[#F3EFEA]">{totalRemaining.toFixed(1)}g</strong>/
+            {totalInitial.toFixed(0)}g
+          </p>
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
-          {spool.ace_slot !== null ? (
-            <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-[#F97316]/15 border border-[#F97316]/40 text-[#F97316] tabular-nums">
-              ACE #{spool.ace_slot}
-            </span>
-          ) : spool.last_ace_slot ? (
-            <span className="px-2 py-0.5 rounded-full text-[11px] bg-[#14181E] border border-[#262E3A] text-[#94A3B8] tabular-nums">
-              Era in ACE #{spool.last_ace_slot}
-            </span>
-          ) : null}
-          <button
-            type="button"
-            onClick={() => onQuickAdjust(spool)}
-            className="p-1.5 rounded-lg bg-[#14181E] hover:bg-[#262E3A] border border-[#262E3A] text-[#CBD5E1] cursor-pointer"
-            title="Rettifica manuale grammi"
-            aria-label={`Rettifica ${spool.name}`}
-          >
-            <SlidersHorizontal className="w-3.5 h-3.5" />
-          </button>
-        </div>
+        <button
+          type="button"
+          onClick={() => onQuickAdjust(spool)}
+          className="tactile-btn p-1.5 rounded-lg bg-[#11100F] hover:bg-[#2A2521] border border-[#2E2A26] text-[#A8A095] hover:text-[#F3EFEA] shrink-0 cursor-pointer"
+          title="Rettifica manuale grammi"
+          aria-label={`Rettifica ${spool.name}`}
+        >
+          <SlidersHorizontal className="w-3.5 h-3.5" />
+        </button>
       </div>
 
       {isCritical && (
         <span
           ref={pulseRef}
-          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#EF4444]/15 border border-[#EF4444]/50 text-xs font-medium text-[#FECACA]"
+          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#F04438]/15 border border-[#F04438]/45 text-xs font-medium text-[#FECACA]"
         >
-          <AlertCircle className="w-3.5 h-3.5 text-[#EF4444] shrink-0" />
+          <AlertCircle className="w-3.5 h-3.5 text-[#F04438] shrink-0" />
           Quasi finito il tuo mezzo chilo!
         </span>
       )}
 
       {isWarning && (
-        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#F59E0B]/15 border border-[#F59E0B]/40 text-xs font-medium text-[#FCD34D]">
-          <AlertCircle className="w-3.5 h-3.5 text-[#F59E0B] shrink-0" />
+        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#E0A44B]/15 border border-[#E0A44B]/45 text-xs font-medium text-[#F2C374]">
+          <AlertCircle className="w-3.5 h-3.5 text-[#E0A44B] shrink-0" />
           Sotto 100g nella tua quota
         </span>
       )}
 
-      {/* Dual progress bars */}
-      <div className="space-y-2.5">
-        {myQuota && (
-          <div className="space-y-1">
-            <div className="flex items-center justify-between text-xs">
-              <span className="text-[#E6E9EF] font-medium">La tua quota ({myName})</span>
-              <span
-                className={`tabular-nums font-semibold ${
-                  isCritical
-                    ? "text-[#FCA5A5]"
-                    : isWarning
-                      ? "text-[#FCD34D]"
-                      : "text-[#E6E9EF]"
-                }`}
-              >
-                {myRemaining.toFixed(1)}g{" "}
-                <span className="text-[#94A3B8] font-normal">
-                  / {myInitial.toFixed(0)}g · {myPct.toFixed(0)}%
-                </span>
-              </span>
-            </div>
-            <div className="h-2.5 w-full rounded-full bg-[#0D0F12] overflow-hidden border border-[#262E3A]">
-              <div
-                ref={myBarRef}
-                className={`h-full rounded-full ${
-                  isCritical
-                    ? "bg-[#EF4444]"
-                    : isWarning
-                      ? "bg-[#F59E0B]"
-                      : "bg-[#F97316]"
-                }`}
-                style={{ width: `${myPct}%` }}
-              />
-            </div>
-          </div>
-        )}
+      {/* Center: SpoolDial + Split 50/50 Vernier Meters */}
+      <div className="flex items-center gap-3.5">
+        <SpoolDial
+          colorHex={spool.color_hex}
+          myPct={myPct}
+          partnerPct={partnerPct}
+          totalPct={totalPct}
+          isCritical={isCritical}
+          isWarning={isWarning}
+          isPrintingSlot={isPrintingSlot}
+          size={88}
+        />
 
-        {partnerQuota ? (
-          <div className="space-y-1">
-            <div className="flex items-center justify-between text-xs">
-              <span className="text-[#94A3B8]">Quota {partnerName}</span>
-              <span className="tabular-nums text-[#CBD5E1]">
-                {partnerRemaining.toFixed(1)}g{" "}
-                <span className="text-[#94A3B8]">
-                  / {partnerInitial.toFixed(0)}g · {partnerPct.toFixed(0)}%
+        <div className="flex-1 min-w-0 space-y-2.5">
+          {myQuota && (
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-1 text-xs">
+                <span className="text-[#F3EFEA] font-medium truncate">
+                  {myName} (Tu)
                 </span>
-              </span>
+                <span
+                  className={`font-mono tabular-nums font-semibold shrink-0 ${
+                    isCritical
+                      ? "text-[#FCA5A5]"
+                      : isWarning
+                        ? "text-[#F2C374]"
+                        : "text-[#F3EFEA]"
+                  }`}
+                >
+                  <AnimatedGrams value={myRemaining} decimals={1} />{" "}
+                  <span className="text-[#A8A095] font-normal">
+                    /{myInitial.toFixed(0)}
+                  </span>
+                </span>
+              </div>
+              <div className="h-2 w-full rounded-full bg-[#0C0B0A] overflow-hidden border border-[#2E2A26]">
+                <div
+                  ref={myBarRef}
+                  className={`h-full w-full ${
+                    isCritical
+                      ? "bg-[#F04438]"
+                      : isWarning
+                        ? "bg-[#E0A44B]"
+                        : "bg-[#FF5C1B]"
+                  }`}
+                  style={{
+                    transformOrigin: "left center",
+                    transform: `scaleX(${myPct / 100})`,
+                  }}
+                />
+              </div>
             </div>
-            <div className="h-2.5 w-full rounded-full bg-[#0D0F12] overflow-hidden border border-[#262E3A]">
-              <div
-                ref={partnerBarRef}
-                className="h-full rounded-full bg-[#38BDF8]"
-                style={{ width: `${partnerPct}%` }}
-              />
+          )}
+
+          {partnerQuota ? (
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-1 text-xs">
+                <span className="text-[#A8A095] truncate">{partnerName}</span>
+                <span className="font-mono tabular-nums text-[#E6DFD6] shrink-0">
+                  <AnimatedGrams value={partnerRemaining} decimals={1} />{" "}
+                  <span className="text-[#A8A095]">/{partnerInitial.toFixed(0)}</span>
+                </span>
+              </div>
+              <div className="h-2 w-full rounded-full bg-[#0C0B0A] overflow-hidden border border-[#2E2A26]">
+                <div
+                  ref={partnerBarRef}
+                  className="h-full w-full bg-[#5BC0EB]"
+                  style={{
+                    transformOrigin: "left center",
+                    transform: `scaleX(${partnerPct / 100})`,
+                  }}
+                />
+              </div>
             </div>
-          </div>
-        ) : (
-          <p className="text-[11px] text-[#94A3B8]">
-            Metà bobina riservata al tuo amico.
-          </p>
-        )}
+          ) : (
+            <p className="text-[11px] text-[#A8A095]">Metà bobina riservata al tuo amico.</p>
+          )}
+        </div>
       </div>
 
-      {/* Quick 1-tap Shelf / ACE mount / Archive controls */}
-      <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#262E3A]/60 text-xs">
+      {/* Quick 1-tap Shelf / ACE mount / Guarded Archive */}
+      <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#2E2A26] text-xs">
         {spool.ace_slot !== null ? (
           <button
             type="button"
@@ -221,9 +264,9 @@ export function SpoolCard({
                 setBusy(false);
               }
             }}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-[#14181E] hover:bg-[#242C37] border border-[#262E3A] text-[#CBD5E1] disabled:opacity-50 cursor-pointer"
+            className="tactile-btn inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-[#11100F] hover:bg-[#26221E] border border-[#2E2A26] text-[#E6DFD6] disabled:opacity-50 cursor-pointer"
           >
-            <PackageOpen className="w-3.5 h-3.5 text-[#38BDF8]" />
+            <PackageOpen className="w-3.5 h-3.5 text-[#5BC0EB]" />
             Togli → Scaffale
           </button>
         ) : (
@@ -231,7 +274,7 @@ export function SpoolCard({
             <select
               value={mountTarget}
               onChange={(e) => setMountTarget(e.target.value)}
-              className="rounded-xl bg-[#0D0F12] border border-[#262E3A] px-2 py-1.5 text-xs text-[#E6E9EF]"
+              className="rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-2 py-1.5 font-mono text-xs text-[#F3EFEA]"
             >
               <option value="1">ACE #1</option>
               <option value="2">ACE #2</option>
@@ -249,7 +292,7 @@ export function SpoolCard({
                   setBusy(false);
                 }
               }}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-[#F97316] hover:bg-[#EA580C] text-[#0D0F12] font-semibold disabled:opacity-50 cursor-pointer"
+              className="tactile-btn inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-[#FF5C1B] hover:bg-[#E54D10] text-[#11100F] font-semibold disabled:opacity-50 cursor-pointer"
             >
               <ArrowUpFromLine className="w-3.5 h-3.5" />
               Rimonta
@@ -260,18 +303,16 @@ export function SpoolCard({
         <button
           type="button"
           disabled={busy}
-          onClick={async () => {
-            setBusy(true);
-            try {
-              await onArchive(spool.id);
-            } finally {
-              setBusy(false);
-            }
-          }}
-          className="inline-flex items-center gap-1 px-2 py-1.5 rounded-xl text-[#94A3B8] hover:text-[#FCA5A5] hover:bg-[#EF4444]/10 cursor-pointer"
+          onClick={handleArchiveClick}
+          className={`tactile-btn inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border cursor-pointer ${
+            confirmArchive
+              ? "bg-[#F04438] border-[#F04438] text-white font-semibold"
+              : "border-transparent text-[#A8A095] hover:text-[#FCA5A5] hover:bg-[#F04438]/10"
+          }`}
+          title={confirmArchive ? "Tocca ancora per confermare" : "Archivia bobina finita"}
         >
           <Archive className="w-3.5 h-3.5" />
-          Archivia
+          {confirmArchive ? "Conferma?" : "Archivia"}
         </button>
       </div>
     </article>

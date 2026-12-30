@@ -94,27 +94,26 @@ export function HistoryView({
   const badge = (status: string) => {
     switch (status) {
       case "completed":
-        return { label: "Completata", cls: "bg-[#22C55E]/15 text-[#86EFAC] border-[#22C55E]/40" };
+        return { label: "Completata", cls: "bg-[#34D399]/15 text-[#6EE7B7] border-[#34D399]/40" };
       case "cancelled":
-        return { label: "Annullata", cls: "bg-[#EF4444]/15 text-[#FCA5A5] border-[#EF4444]/40" };
+        return { label: "Annullata", cls: "bg-[#F04438]/15 text-[#FCA5A5] border-[#F04438]/40" };
       default:
-        return { label: "Rettifica", cls: "bg-[#38BDF8]/15 text-[#7DD3FC] border-[#38BDF8]/40" };
+        return { label: "Rettifica", cls: "bg-[#5BC0EB]/15 text-[#7AD0F2] border-[#5BC0EB]/40" };
     }
   };
 
   return (
     <div className="space-y-3">
-      {/* Optional Passphrase Unlock Card */}
       {!groupKey ? (
         <form
           onSubmit={handleUnlock}
-          className="rounded-2xl border border-[#262E3A] bg-[#14181E] p-3.5 space-y-2.5"
+          className="rounded-2xl border border-[#2E2A26] bg-[#181614] p-3.5 space-y-2.5"
         >
-          <div className="flex items-center gap-2 text-xs font-semibold text-[#E6E9EF]">
-            <KeyRound className="w-4 h-4 text-[#F97316]" />
+          <div className="flex items-center gap-2 text-xs font-semibold text-[#F3EFEA]">
+            <KeyRound className="w-4 h-4 text-[#FF5C1B]" />
             Sblocca dettagli log con Passphrase
           </div>
-          <p className="text-[11px] text-[#94A3B8] leading-relaxed">
+          <p className="text-[11px] text-[#A8A095] leading-relaxed">
             Opzionale: decifra nomi file, layer di stop e note solo sul tuo dispositivo con Argon2id + AES-256-GCM.
           </p>
           <div className="flex gap-2">
@@ -124,38 +123,38 @@ export function HistoryView({
               value={passphrase}
               onChange={(e) => setPassphrase(e.target.value)}
               placeholder="Passphrase condivisa..."
-              className="flex-1 rounded-xl bg-[#0D0F12] border border-[#262E3A] px-3 py-2 text-xs text-[#E6E9EF] focus:outline-none focus:border-[#F97316]"
+              className="flex-1 rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-3 py-2 text-xs text-[#F3EFEA]"
             />
             <button
               type="submit"
               disabled={unlockBusy}
-              className="px-3.5 py-2 rounded-xl bg-[#F97316] hover:bg-[#EA580C] disabled:opacity-50 text-xs font-semibold text-[#0D0F12] inline-flex items-center gap-1.5 cursor-pointer"
+              className="tactile-btn px-3.5 py-2 rounded-xl bg-[#FF5C1B] hover:bg-[#E54D10] disabled:opacity-50 text-xs font-semibold text-[#11100F] inline-flex items-center gap-1.5 cursor-pointer"
             >
               <Unlock className="w-3.5 h-3.5" />
               {unlockBusy ? "Sblocco..." : "Sblocca"}
             </button>
           </div>
-          <label className="flex items-center gap-2 text-[11px] text-[#94A3B8] cursor-pointer">
+          <label className="flex items-center gap-2 text-[11px] text-[#A8A095] cursor-pointer">
             <input
               type="checkbox"
               checked={rememberSession}
               onChange={(e) => setRememberSession(e.target.checked)}
-              className="accent-[#F97316]"
+              className="accent-[#FF5C1B]"
             />
             Ricorda solo per questa scheda (sessionStorage)
           </label>
           {unlockErr && <p className="text-xs text-[#FCA5A5]">{unlockErr}</p>}
         </form>
       ) : (
-        <div className="flex items-center justify-between rounded-xl border border-[#22C55E]/35 bg-[#22C55E]/10 px-3 py-2 text-xs">
-          <span className="inline-flex items-center gap-1.5 text-[#86EFAC] font-medium">
+        <div className="flex items-center justify-between rounded-xl border border-[#34D399]/35 bg-[#34D399]/10 px-3 py-2 text-xs">
+          <span className="inline-flex items-center gap-1.5 text-[#6EE7B7] font-medium">
             <ShieldCheck className="w-4 h-4" />
             Log decifrati sul dispositivo
           </span>
           <button
             type="button"
             onClick={onLockKey}
-            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#0D0F12] border border-[#262E3A] text-[#CBD5E1] cursor-pointer"
+            className="tactile-btn inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#0C0B0A] border border-[#2E2A26] text-[#E6DFD6] cursor-pointer"
           >
             <Lock className="w-3 h-3" /> Blocca
           </button>
@@ -174,10 +173,10 @@ export function HistoryView({
             key={f.id}
             type="button"
             onClick={() => setStatusFilter(f.id)}
-            className={`px-3 py-1 rounded-full text-xs font-medium border shrink-0 cursor-pointer ${
+            className={`tactile-btn px-3 py-1 rounded-full text-xs font-medium border shrink-0 cursor-pointer ${
               statusFilter === f.id
-                ? "bg-[#F97316] border-[#F97316] text-[#0D0F12]"
-                : "bg-[#14181E] border-[#262E3A] text-[#94A3B8] hover:text-[#E6E9EF]"
+                ? "bg-[#FF5C1B] border-[#FF5C1B] text-[#11100F] font-semibold"
+                : "bg-[#181614] border-[#2E2A26] text-[#A8A095] hover:text-[#F3EFEA]"
             }`}
           >
             {f.label}
@@ -186,7 +185,7 @@ export function HistoryView({
       </div>
 
       {filtered.length === 0 ? (
-        <div className="rounded-2xl border border-dashed border-[#262E3A] bg-[#14181E] p-6 text-center text-xs text-[#94A3B8]">
+        <div className="rounded-2xl border border-dashed border-[#2E2A26] bg-[#181614] p-6 text-center text-xs text-[#A8A095]">
           Nessun log presente per questo filtro.
         </div>
       ) : (
@@ -203,10 +202,10 @@ export function HistoryView({
             return (
               <div
                 key={row.id}
-                className="rounded-2xl border border-[#262E3A] bg-[#14181E] p-3 space-y-1.5"
+                className="rounded-2xl border border-[#2E2A26] bg-[#181614] p-3.5 space-y-1.5"
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="font-mono text-xs text-[#E6E9EF] truncate">
+                  <span className="font-mono text-xs text-[#F3EFEA] truncate">
                     {dec?.payload ? dec.payload.filename : "Dettagli cifrati (E2EE)"}
                   </span>
                   <span className={`px-2 py-0.5 text-[11px] rounded-full border shrink-0 ${b.cls}`}>
@@ -214,30 +213,28 @@ export function HistoryView({
                   </span>
                 </div>
 
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#94A3B8]">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#A8A095]">
                   <span>
-                    {spoolName} · <strong className="text-[#CBD5E1]">{userName}</strong>
+                    {spoolName} · <strong className="text-[#E6DFD6]">{userName}</strong>
                     {dec?.payload?.stopped_at_layer != null &&
-                      ` · Stop layer ${dec.payload.stopped_at_layer}/${dec.payload.total_layers}`}
+                      ` · Stop L${dec.payload.stopped_at_layer}/${dec.payload.total_layers}`}
                   </span>
-                  <span className="tabular-nums">
+                  <span className="font-mono tabular-nums">
                     Scalati{" "}
-                    <strong className="text-[#E6E9EF]">
+                    <strong className="text-[#F3EFEA]">
                       {Number(row.grams_deducted).toFixed(1)}g
                     </strong>
                     {row.status === "cancelled" && saved > 0.05 && (
-                      <span className="ml-1.5 text-[#22C55E] font-medium">
+                      <span className="ml-1.5 text-[#34D399] font-medium">
                         (risparmiati {saved.toFixed(1)}g)
                       </span>
                     )}
                   </span>
                 </div>
 
-                {dec?.error && (
-                  <p className="text-[11px] text-[#F59E0B]">{dec.error}</p>
-                )}
+                {dec?.error && <p className="text-[11px] text-[#E0A44B]">{dec.error}</p>}
 
-                <div className="flex items-center justify-between text-[11px] text-[#64748B]">
+                <div className="flex items-center justify-between text-[11px] text-[#787168]">
                   <span>{new Date(row.created_at).toLocaleString("it-IT")}</span>
                   {dec?.payload?.notes && <span>{dec.payload.notes}</span>}
                 </div>

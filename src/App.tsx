@@ -41,11 +41,11 @@ export function App() {
 
   if (!snapshot) {
     return (
-      <div className="min-h-screen bg-[#0D0F12] flex items-center justify-center p-6">
+      <div className="min-h-screen bg-[#11100F] flex items-center justify-center p-6">
         <div className="w-full max-w-md space-y-3">
-          <div className="h-8 w-40 rounded-lg bg-[#14181E] animate-pulse" />
-          <div className="h-28 w-full rounded-xl bg-[#14181E] animate-pulse" />
-          <div className="h-28 w-full rounded-xl bg-[#14181E] animate-pulse" />
+          <div className="h-8 w-40 rounded-lg bg-[#181614] border border-[#2E2A26] animate-pulse" />
+          <div className="h-28 w-full rounded-xl bg-[#181614] border border-[#2E2A26] animate-pulse" />
+          <div className="h-28 w-full rounded-xl bg-[#181614] border border-[#2E2A26] animate-pulse" />
         </div>
       </div>
     );
@@ -60,72 +60,113 @@ export function App() {
     "Amico";
 
   return (
-    <div className="min-h-screen bg-[#0D0F12] text-[#E6E9EF] flex flex-col">
-      {/* Top Bar */}
-      <header className="sticky top-0 z-20 border-b border-[#262E3A] bg-[#0D0F12]/95 px-4 py-2.5 flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <div className="w-6 h-6 rounded-md bg-[#F97316] flex items-center justify-center text-[#0D0F12] font-bold text-xs">
-            S
+    <div className="min-h-screen bg-[#11100F] text-[#F3EFEA] flex flex-col">
+      {/* Rams Instrument Header */}
+      <header className="sticky top-0 z-20 border-b border-[#2E2A26] bg-[#11100F]/95 px-4 py-2.5">
+        <div className="max-w-3xl mx-auto flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <svg
+              viewBox="0 0 28 28"
+              className="w-7 h-7 shrink-0"
+              aria-hidden="true"
+            >
+              <rect
+                x="1"
+                y="1"
+                width="26"
+                height="26"
+                rx="6"
+                fill="#181614"
+                stroke="#2E2A26"
+                strokeWidth="1.25"
+              />
+              <path
+                d="M 14 21 A 7 7 0 0 1 14 7"
+                fill="none"
+                stroke="#FF5C1B"
+                strokeWidth="2.4"
+                strokeLinecap="round"
+              />
+              <path
+                d="M 14 21 A 7 7 0 0 0 14 7"
+                fill="none"
+                stroke="#5BC0EB"
+                strokeWidth="2.4"
+                strokeLinecap="round"
+              />
+              <circle cx="14" cy="14" r="2.2" fill="#F3EFEA" />
+            </svg>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <span className="font-semibold text-sm tracking-tight text-[#F3EFEA]">
+                  SpoolSplit
+                </span>
+                {snapshot.active_group && (
+                  <span className="hidden sm:inline text-xs text-[#A8A095] truncate">
+                    · {snapshot.active_group.name}
+                  </span>
+                )}
+              </div>
+            </div>
+            {snapshot.pending_sync_count > 0 && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] bg-[#E0A44B]/15 border border-[#E0A44B]/40 text-[#E0A44B] font-mono tabular-nums">
+                <CloudOff className="w-3 h-3" />
+                {snapshot.pending_sync_count}
+              </span>
+            )}
           </div>
-          <span className="font-semibold text-sm tracking-tight">SpoolSplit</span>
-          {snapshot.pending_sync_count > 0 && (
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] bg-[#F59E0B]/15 border border-[#F59E0B]/40 text-[#FCD34D] tabular-nums">
-              <CloudOff className="w-3 h-3" />
-              {snapshot.pending_sync_count} in coda
-            </span>
+
+          {readyForDashboard && (
+            <nav className="inline-flex rounded-lg bg-[#0C0B0A] p-0.5 border border-[#2E2A26]">
+              <button
+                type="button"
+                onClick={() => setTab("spools")}
+                className={`tactile-btn inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium cursor-pointer ${
+                  tab === "spools"
+                    ? "bg-[#1E1B18] text-[#F3EFEA] border border-[#433D37]"
+                    : "text-[#A8A095] hover:text-[#F3EFEA] border border-transparent"
+                }`}
+              >
+                <Disc className="w-3.5 h-3.5 text-[#FF5C1B]" /> Bobine
+              </button>
+              <button
+                type="button"
+                onClick={() => setTab("logs")}
+                className={`tactile-btn inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium cursor-pointer ${
+                  tab === "logs"
+                    ? "bg-[#1E1B18] text-[#F3EFEA] border border-[#433D37]"
+                    : "text-[#A8A095] hover:text-[#F3EFEA] border border-transparent"
+                }`}
+              >
+                <History className="w-3.5 h-3.5" /> Log
+              </button>
+              <button
+                type="button"
+                onClick={() => setTab("settings")}
+                className={`tactile-btn inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium cursor-pointer ${
+                  tab === "settings"
+                    ? "bg-[#1E1B18] text-[#F3EFEA] border border-[#433D37]"
+                    : "text-[#A8A095] hover:text-[#F3EFEA] border border-transparent"
+                }`}
+              >
+                <Settings className="w-3.5 h-3.5" /> Impostazioni
+              </button>
+            </nav>
           )}
         </div>
-
-        {readyForDashboard && (
-          <nav className="inline-flex rounded-lg bg-[#14181E] p-0.5 border border-[#262E3A]">
-            <button
-              type="button"
-              onClick={() => setTab("spools")}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium cursor-pointer ${
-                tab === "spools"
-                  ? "bg-[#1B2129] text-[#E6E9EF]"
-                  : "text-[#94A3B8] hover:text-[#E6E9EF]"
-              }`}
-            >
-              <Disc className="w-3.5 h-3.5 text-[#F97316]" /> Bobine
-            </button>
-            <button
-              type="button"
-              onClick={() => setTab("logs")}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium cursor-pointer ${
-                tab === "logs"
-                  ? "bg-[#1B2129] text-[#E6E9EF]"
-                  : "text-[#94A3B8] hover:text-[#E6E9EF]"
-              }`}
-            >
-              <History className="w-3.5 h-3.5" /> Log
-            </button>
-            <button
-              type="button"
-              onClick={() => setTab("settings")}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium cursor-pointer ${
-                tab === "settings"
-                  ? "bg-[#1B2129] text-[#E6E9EF]"
-                  : "text-[#94A3B8] hover:text-[#E6E9EF]"
-              }`}
-            >
-              <Settings className="w-3.5 h-3.5" /> Impostazioni
-            </button>
-          </nav>
-        )}
       </header>
 
-      <main className="flex-1 p-4 max-w-2xl w-full mx-auto space-y-3.5">
+      <main className="flex-1 p-4 max-w-3xl w-full mx-auto space-y-3.5">
         {toast && (
-          <div className="rounded-lg border border-[#22C55E]/40 bg-[#22C55E]/15 px-3 py-2 text-xs text-[#86EFAC]">
+          <div className="rounded-xl border border-[#34D399]/45 bg-[#34D399]/10 px-3.5 py-2 text-xs text-[#A7F3D0]">
             {toast}
           </div>
         )}
 
         {readyForDashboard && snapshot.anycubic_token_expired && (
-          <div className="rounded-lg border border-[#EF4444]/50 bg-[#EF4444]/15 px-3 py-2 text-xs text-[#FECACA] flex items-center justify-between gap-2">
+          <div className="rounded-xl border border-[#F04438]/55 bg-[#F04438]/12 px-3.5 py-2.5 text-xs text-[#FECACA] flex items-center justify-between gap-2">
             <span className="flex items-center gap-2">
-              <AlertTriangle className="w-4 h-4 text-[#EF4444] shrink-0" />
+              <AlertTriangle className="w-4 h-4 text-[#F04438] shrink-0" />
               <span>
                 Token Anycubic scaduto: basta che uno dei due lo aggiorni nelle Impostazioni.
               </span>
@@ -133,7 +174,7 @@ export function App() {
             <button
               type="button"
               onClick={() => setTab("settings")}
-              className="px-2 py-1 rounded bg-[#EF4444] text-white font-semibold shrink-0 cursor-pointer"
+              className="tactile-btn px-2.5 py-1 rounded-lg bg-[#F04438] text-white font-semibold shrink-0 cursor-pointer"
             >
               Aggiorna
             </button>
@@ -145,13 +186,9 @@ export function App() {
         ) : (
           <>
             <LivePrintBanner
-              telemetry={snapshot.telemetry}
-              activeGcodeMap={snapshot.active_gcode_map}
-              assignment={snapshot.print_assignment}
-              activeClaim={snapshot.active_print_claim}
-              members={snapshot.group_members}
-              warnings={snapshot.pre_print_warnings}
+              snapshot={snapshot}
               partnerName={partnerName}
+              onUpdated={setSnapshot}
               onChangeAssignment={async (a) => setSnapshot(await api.setPrintAssignment(a))}
             />
 

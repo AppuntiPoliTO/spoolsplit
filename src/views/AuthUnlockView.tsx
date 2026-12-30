@@ -83,15 +83,15 @@ export function AuthUnlockView({ snapshot, onUpdated }: AuthUnlockViewProps) {
   return (
     <div className="max-w-md mx-auto py-6 space-y-5">
       <div className="space-y-1.5">
-        <div className="flex items-center gap-2">
-          <div className="w-8 h-8 rounded-lg bg-[#F97316]/15 border border-[#F97316]/40 flex items-center justify-center">
-            <ShieldCheck className="w-4 h-4 text-[#F97316]" />
+        <div className="flex items-center gap-2.5">
+          <div className="w-8 h-8 rounded-lg bg-[#FF5C1B]/15 border border-[#FF5C1B]/45 flex items-center justify-center">
+            <ShieldCheck className="w-4 h-4 text-[#FF5C1B]" />
           </div>
-          <h1 className="text-lg font-semibold text-[#E6E9EF] tracking-tight">
+          <h1 className="text-lg font-semibold text-[#F3EFEA] tracking-tight">
             {isSignedIn ? "Sblocca i log cifrati" : "Accedi a SpoolSplit"}
           </h1>
         </div>
-        <p className="text-xs text-[#94A3B8] leading-relaxed">
+        <p className="text-xs text-[#A8A095] leading-relaxed">
           {isSignedIn
             ? "La passphrase condivisa resta solo su questo PC e deriva la chiave AES-256-GCM con Argon2id."
             : "Gestisci bobine divise a metà e log di stampa cifrati End-to-End con il tuo amico."}
@@ -101,16 +101,16 @@ export function AuthUnlockView({ snapshot, onUpdated }: AuthUnlockViewProps) {
       {!isSignedIn ? (
         <form
           onSubmit={handleAuthSubmit}
-          className="rounded-xl border border-[#262E3A] bg-[#14181E] p-4 space-y-3.5"
+          className="rounded-2xl border border-[#2E2A26] bg-[#181614] p-4 space-y-3.5"
         >
-          <div className="grid grid-cols-2 rounded-lg bg-[#0D0F12] p-0.5 border border-[#262E3A]">
+          <div className="grid grid-cols-2 rounded-xl bg-[#0C0B0A] p-0.5 border border-[#2E2A26]">
             <button
               type="button"
               onClick={() => setAuthMode("signin")}
-              className={`py-1.5 text-xs font-medium rounded-md cursor-pointer ${
+              className={`tactile-btn py-1.5 text-xs font-medium rounded-lg cursor-pointer ${
                 authMode === "signin"
-                  ? "bg-[#1B2129] text-[#E6E9EF]"
-                  : "text-[#94A3B8] hover:text-[#E6E9EF]"
+                  ? "bg-[#1E1B18] text-[#F3EFEA] border border-[#433D37]"
+                  : "text-[#A8A095] hover:text-[#F3EFEA] border border-transparent"
               }`}
             >
               Accedi
@@ -118,10 +118,10 @@ export function AuthUnlockView({ snapshot, onUpdated }: AuthUnlockViewProps) {
             <button
               type="button"
               onClick={() => setAuthMode("signup")}
-              className={`py-1.5 text-xs font-medium rounded-md cursor-pointer ${
+              className={`tactile-btn py-1.5 text-xs font-medium rounded-lg cursor-pointer ${
                 authMode === "signup"
-                  ? "bg-[#1B2129] text-[#E6E9EF]"
-                  : "text-[#94A3B8] hover:text-[#E6E9EF]"
+                  ? "bg-[#1E1B18] text-[#F3EFEA] border border-[#433D37]"
+                  : "text-[#A8A095] hover:text-[#F3EFEA] border border-transparent"
               }`}
             >
               Registrati
@@ -129,19 +129,19 @@ export function AuthUnlockView({ snapshot, onUpdated }: AuthUnlockViewProps) {
           </div>
 
           <label className="block space-y-1">
-            <span className="text-xs text-[#94A3B8]">Email</span>
+            <span className="text-xs text-[#A8A095]">Email</span>
             <input
               type="email"
               required
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               placeholder="nome@esempio.it"
-              className="w-full rounded-lg bg-[#0D0F12] border border-[#262E3A] px-3 py-2 text-sm text-[#E6E9EF] focus:outline-none focus:border-[#F97316]"
+              className="w-full rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-3 py-2 text-sm text-[#F3EFEA]"
             />
           </label>
 
           <label className="block space-y-1">
-            <span className="text-xs text-[#94A3B8]">Password</span>
+            <span className="text-xs text-[#A8A095]">Password</span>
             <input
               type="password"
               required
@@ -149,47 +149,51 @@ export function AuthUnlockView({ snapshot, onUpdated }: AuthUnlockViewProps) {
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               placeholder="••••••••"
-              className="w-full rounded-lg bg-[#0D0F12] border border-[#262E3A] px-3 py-2 text-sm text-[#E6E9EF] focus:outline-none focus:border-[#F97316]"
+              className="w-full rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-3 py-2 text-sm text-[#F3EFEA]"
             />
           </label>
 
           <button
             type="submit"
             disabled={busy}
-            className="w-full py-2 rounded-lg bg-[#F97316] hover:bg-[#EA580C] disabled:opacity-50 text-sm font-semibold text-[#0D0F12] cursor-pointer"
+            className="tactile-btn w-full py-2.5 rounded-xl bg-[#FF5C1B] hover:bg-[#E54D10] disabled:opacity-50 text-sm font-semibold text-[#11100F] cursor-pointer"
           >
             {busy
               ? "Connessione..."
               : authMode === "signin"
-                ? "Accedi a Supabase"
+                ? "Accedi"
                 : "Crea account"}
           </button>
         </form>
       ) : (
         <form
           onSubmit={handleGroupSubmit}
-          className="rounded-xl border border-[#262E3A] bg-[#14181E] p-4 space-y-3.5"
+          className="rounded-2xl border border-[#2E2A26] bg-[#181614] p-4 space-y-3.5"
         >
-          <div className="flex items-center justify-between text-xs text-[#94A3B8]">
+          <div className="flex items-center justify-between text-xs text-[#A8A095]">
             <span>Connesso come {snapshot.session_email}</span>
             <button
               type="button"
               onClick={async () => onUpdated(await api.authSignOut())}
-              className="text-[#F97316] hover:underline cursor-pointer"
+              className="text-[#FF5C1B] hover:underline cursor-pointer"
             >
               Esci
             </button>
           </div>
 
-          <div className="grid grid-cols-3 rounded-lg bg-[#0D0F12] p-0.5 border border-[#262E3A]">
+          <div
+            className={`grid ${
+              snapshot.groups.length > 0 ? "grid-cols-3" : "grid-cols-2"
+            } rounded-xl bg-[#0C0B0A] p-0.5 border border-[#2E2A26]`}
+          >
             {snapshot.groups.length > 0 && (
               <button
                 type="button"
                 onClick={() => setGroupMode("unlock")}
-                className={`py-1.5 text-xs font-medium rounded-md cursor-pointer flex items-center justify-center gap-1 ${
+                className={`tactile-btn py-1.5 text-xs font-medium rounded-lg cursor-pointer flex items-center justify-center gap-1 ${
                   groupMode === "unlock"
-                    ? "bg-[#1B2129] text-[#E6E9EF]"
-                    : "text-[#94A3B8] hover:text-[#E6E9EF]"
+                    ? "bg-[#1E1B18] text-[#F3EFEA] border border-[#433D37]"
+                    : "text-[#A8A095] hover:text-[#F3EFEA] border border-transparent"
                 }`}
               >
                 <Lock className="w-3 h-3" /> Sblocca
@@ -198,10 +202,10 @@ export function AuthUnlockView({ snapshot, onUpdated }: AuthUnlockViewProps) {
             <button
               type="button"
               onClick={() => setGroupMode("create")}
-              className={`py-1.5 text-xs font-medium rounded-md cursor-pointer flex items-center justify-center gap-1 ${
+              className={`tactile-btn py-1.5 text-xs font-medium rounded-lg cursor-pointer flex items-center justify-center gap-1 ${
                 groupMode === "create"
-                  ? "bg-[#1B2129] text-[#E6E9EF]"
-                  : "text-[#94A3B8] hover:text-[#E6E9EF]"
+                  ? "bg-[#1E1B18] text-[#F3EFEA] border border-[#433D37]"
+                  : "text-[#A8A095] hover:text-[#F3EFEA] border border-transparent"
               }`}
             >
               <Users className="w-3 h-3" /> Crea gruppo
@@ -209,10 +213,10 @@ export function AuthUnlockView({ snapshot, onUpdated }: AuthUnlockViewProps) {
             <button
               type="button"
               onClick={() => setGroupMode("join")}
-              className={`py-1.5 text-xs font-medium rounded-md cursor-pointer flex items-center justify-center gap-1 ${
+              className={`tactile-btn py-1.5 text-xs font-medium rounded-lg cursor-pointer flex items-center justify-center gap-1 ${
                 groupMode === "join"
-                  ? "bg-[#1B2129] text-[#E6E9EF]"
-                  : "text-[#94A3B8] hover:text-[#E6E9EF]"
+                  ? "bg-[#1E1B18] text-[#F3EFEA] border border-[#433D37]"
+                  : "text-[#A8A095] hover:text-[#F3EFEA] border border-transparent"
               }`}
             >
               <UserPlus className="w-3 h-3" /> Unisciti
@@ -221,11 +225,11 @@ export function AuthUnlockView({ snapshot, onUpdated }: AuthUnlockViewProps) {
 
           {groupMode === "unlock" && snapshot.groups.length > 0 && (
             <label className="block space-y-1">
-              <span className="text-xs text-[#94A3B8]">Gruppo</span>
+              <span className="text-xs text-[#A8A095]">Gruppo</span>
               <select
                 value={selectedGroupId || snapshot.groups[0].id}
                 onChange={(e) => setSelectedGroupId(e.target.value)}
-                className="w-full rounded-lg bg-[#0D0F12] border border-[#262E3A] px-3 py-2 text-sm text-[#E6E9EF]"
+                className="w-full rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-3 py-2 text-sm text-[#F3EFEA]"
               >
                 {snapshot.groups.map((g) => (
                   <option key={g.id} value={g.id}>
@@ -239,24 +243,26 @@ export function AuthUnlockView({ snapshot, onUpdated }: AuthUnlockViewProps) {
           {groupMode === "create" && (
             <>
               <label className="block space-y-1">
-                <span className="text-xs text-[#94A3B8]">Nome gruppo condiviso</span>
+                <span className="text-xs text-[#A8A095]">Nome gruppo condiviso</span>
                 <input
                   type="text"
                   required
                   value={groupName}
                   onChange={(e) => setGroupName(e.target.value)}
-                  className="w-full rounded-lg bg-[#0D0F12] border border-[#262E3A] px-3 py-2 text-sm text-[#E6E9EF]"
+                  className="w-full rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-3 py-2 text-sm text-[#F3EFEA]"
                 />
               </label>
               <label className="block space-y-1">
-                <span className="text-xs text-[#94A3B8]">Il tuo nome visibile all&apos;amico</span>
+                <span className="text-xs text-[#A8A095]">
+                  Il tuo nome visibile all&apos;amico
+                </span>
                 <input
                   type="text"
                   required
                   placeholder="es. Marco"
                   value={displayName}
                   onChange={(e) => setDisplayName(e.target.value)}
-                  className="w-full rounded-lg bg-[#0D0F12] border border-[#262E3A] px-3 py-2 text-sm text-[#E6E9EF]"
+                  className="w-full rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-3 py-2 text-sm text-[#F3EFEA]"
                 />
               </label>
             </>
@@ -265,33 +271,33 @@ export function AuthUnlockView({ snapshot, onUpdated }: AuthUnlockViewProps) {
           {groupMode === "join" && (
             <>
               <label className="block space-y-1">
-                <span className="text-xs text-[#94A3B8]">Codice invito gruppo</span>
+                <span className="text-xs text-[#A8A095]">Codice invito gruppo</span>
                 <input
                   type="text"
                   required
                   placeholder="es. A1B2C3D4"
                   value={inviteCode}
                   onChange={(e) => setInviteCode(e.target.value.toUpperCase())}
-                  className="w-full rounded-lg bg-[#0D0F12] border border-[#262E3A] px-3 py-2 text-sm font-mono uppercase text-[#E6E9EF]"
+                  className="w-full rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-3 py-2 text-sm font-mono uppercase text-[#F3EFEA]"
                 />
               </label>
               <label className="block space-y-1">
-                <span className="text-xs text-[#94A3B8]">Il tuo nome visibile</span>
+                <span className="text-xs text-[#A8A095]">Il tuo nome visibile</span>
                 <input
                   type="text"
                   required
                   placeholder="es. Luca"
                   value={displayName}
                   onChange={(e) => setDisplayName(e.target.value)}
-                  className="w-full rounded-lg bg-[#0D0F12] border border-[#262E3A] px-3 py-2 text-sm text-[#E6E9EF]"
+                  className="w-full rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-3 py-2 text-sm text-[#F3EFEA]"
                 />
               </label>
             </>
           )}
 
           <label className="block space-y-1">
-            <span className="flex items-center gap-1 text-xs text-[#94A3B8]">
-              <KeyRound className="w-3.5 h-3.5 text-[#F97316]" />
+            <span className="flex items-center gap-1 text-xs text-[#A8A095]">
+              <KeyRound className="w-3.5 h-3.5 text-[#FF5C1B]" />
               Passphrase condivisa E2E
             </span>
             <input
@@ -301,14 +307,14 @@ export function AuthUnlockView({ snapshot, onUpdated }: AuthUnlockViewProps) {
               value={passphrase}
               onChange={(e) => setPassphrase(e.target.value)}
               placeholder="Passphrase segreta scelta tra voi due"
-              className="w-full rounded-lg bg-[#0D0F12] border border-[#262E3A] px-3 py-2 text-sm text-[#E6E9EF] focus:outline-none focus:border-[#F97316]"
+              className="w-full rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-3 py-2 text-sm text-[#F3EFEA]"
             />
           </label>
 
           <button
             type="submit"
             disabled={busy}
-            className="w-full py-2 rounded-lg bg-[#F97316] hover:bg-[#EA580C] disabled:opacity-50 text-sm font-semibold text-[#0D0F12] cursor-pointer"
+            className="tactile-btn w-full py-2.5 rounded-xl bg-[#FF5C1B] hover:bg-[#E54D10] disabled:opacity-50 text-sm font-semibold text-[#11100F] cursor-pointer"
           >
             {busy
               ? "Derivazione chiave Argon2id..."
@@ -322,12 +328,12 @@ export function AuthUnlockView({ snapshot, onUpdated }: AuthUnlockViewProps) {
       )}
 
       {error && (
-        <div className="rounded-lg border border-[#EF4444]/40 bg-[#EF4444]/10 p-3 text-xs text-[#FCA5A5]">
+        <div className="rounded-xl border border-[#F04438]/40 bg-[#F04438]/10 p-3 text-xs text-[#FCA5A5]">
           {error}
         </div>
       )}
       {info && (
-        <div className="rounded-lg border border-[#22C55E]/40 bg-[#22C55E]/10 p-3 text-xs text-[#86EFAC]">
+        <div className="rounded-xl border border-[#34D399]/40 bg-[#34D399]/10 p-3 text-xs text-[#6EE7B7]">
           {info}
         </div>
       )}
