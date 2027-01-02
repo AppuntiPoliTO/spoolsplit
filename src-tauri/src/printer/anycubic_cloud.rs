@@ -148,6 +148,9 @@ impl AnycubicCloudClient {
         on_token_refreshed: Option<TokenRefreshCallback>,
     ) -> Result<Self> {
         let http = Client::builder()
+            .http1_only()
+            .tcp_keepalive(Duration::from_secs(20))
+            .pool_idle_timeout(Duration::from_secs(30))
             .timeout(Duration::from_secs(7))
             .connect_timeout(Duration::from_secs(4))
             .build()
@@ -1585,5 +1588,40 @@ mod tests {
             sanitize_anycubic_token("eyJhbGciOi\nJSUzI1NiJ9"),
             "eyJhbGciOiJSUzI1NiJ9"
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires ANYCUBIC_TEST_TOKEN_PATH pointing to a valid token file"]
+    async fn live_cloud_connection_smoke() {
+        let path = std::env::var("ANYCUBIC_TEST_TOKEN_PATH").expect("ANYCUBIC_TEST_TOKEN_PATH");
+        let raw = std::fs::read_to_string(path).expect("read token file");
+        let token = sanitize_anycubic_token(&raw);
+        let secret = AnycubicTokenSecret {
+            raw_input_token: token,
+            xx_token: None,
+            updated_by: "smoke".to_string(),
+        };
+        let started = std::time::Instant::now();
+        let client = AnycubicCloudClient::new(Some(secret), None, None).unwrap();
+        let report = client.test_connection().await;
+        println!(
+            "ELAPSED_MS={} ok={} token_expired={} printers={} summary={}",
+            started.elapsed().as_millis(),
+            report.ok,
+            report.token_expired,
+            report.printers.len(),
+            report.summary
+        );
+        for p in &report.printers {
+            println!(
+                "PRINTER id={} name={} online={} slots={}",
+                p.id,
+                p.name,
+                p.online,
+                p.ace_slots.len()
+            );
+        }
+        assert!(report.ok, "Cloud connection failed: {}", report.summary);
+        assert!(!report.printers.is_empty(), "No printers returned");
     }
 }

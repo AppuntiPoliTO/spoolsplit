@@ -570,6 +570,18 @@ impl AppState {
             }
             self.try_auto_unlock_active_group().await;
             let _ = self.sync_from_remote(group.id).await;
+        } else {
+            *self.active_group.write().await = None;
+            *self.cipher.write().await = None;
+            *self.anycubic_token.write().await = None;
+            *self.group_members.write().await = Vec::new();
+            *self.spools.write().await = Vec::new();
+            *self.logs.write().await = Vec::new();
+            *self.active_print_claim.write().await = None;
+            *self.pending_cloud_projects.write().await = Vec::new();
+            self.settings.write().await.active_group_id = None;
+            let _ = self.persist_settings().await;
+            let _ = CredentialStore::clear_anycubic_token();
         }
         Ok(())
     }

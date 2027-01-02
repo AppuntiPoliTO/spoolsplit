@@ -214,6 +214,9 @@ pub struct SupabaseClient {
 impl SupabaseClient {
     pub fn new(base_url: Option<String>, publishable_key: Option<String>) -> Result<Self> {
         let http = Client::builder()
+            .http1_only()
+            .tcp_keepalive(std::time::Duration::from_secs(20))
+            .pool_idle_timeout(std::time::Duration::from_secs(30))
             .timeout(std::time::Duration::from_secs(15))
             .connect_timeout(std::time::Duration::from_secs(6))
             .build()
