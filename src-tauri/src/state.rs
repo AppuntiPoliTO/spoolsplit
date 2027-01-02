@@ -4,10 +4,11 @@ use crate::core::crypto::{
 use crate::core::gcode_parser::GcodeFilamentMap;
 use crate::core::spool_engine::{
     build_partial_split_quotas, check_low_quota_alerts, compute_friend_balance,
-    compute_usage_deductions, evaluate_pre_print, reconcile_ace_slots, round2,
-    split_user_deductions, AceSyncAction, FriendBalanceSummary, LowQuotaAlert, PrePrintWarning,
-    PrintAssignment, PrintLogPayload, PrintLogStatus, QuotaInitSpec, SplitAllocationMode, Spool,
-    SpoolDeductionPlan, DEFAULT_ACE_SPOOL_GRAMS, DEFAULT_LOW_THRESHOLD_GRAMS,
+    compute_usage_deductions, evaluate_pre_print, match_cloud_material_to_spool,
+    reconcile_ace_slots, round2, split_user_deductions, AceSyncAction, FriendBalanceSummary,
+    LowQuotaAlert, PrePrintWarning, PrintAssignment, PrintLogPayload, PrintLogStatus,
+    QuotaInitSpec, SplitAllocationMode, Spool, SpoolDeductionPlan, SpoolSlotHistoryEntry,
+    DEFAULT_ACE_SPOOL_GRAMS, DEFAULT_LOW_THRESHOLD_GRAMS,
 };
 use crate::lifecycle::ipc_server::data_dir;
 use crate::lifecycle::slicer_watcher::{discover_slicer_path, notify_smart_exit_ready};
@@ -125,6 +126,7 @@ pub struct BootstrapSnapshot {
     pub pending_cloud_projects: Vec<CloudProjectRecord>,
     pub active_print_claim: Option<ActivePrintClaim>,
     pub spools: Vec<Spool>,
+    pub slot_history: Vec<SpoolSlotHistoryEntry>,
     pub logs: Vec<DecryptedLogEntry>,
     pub telemetry: PrinterTelemetry,
     pub active_gcode_map: Option<GcodeFilamentMap>,
@@ -157,6 +159,7 @@ pub struct AppState {
     pub telegram_notified_ids: RwLock<HashSet<String>>,
     pub active_print_claim: RwLock<Option<ActivePrintClaim>>,
     pub spools: RwLock<Vec<Spool>>,
+    pub slot_history: RwLock<Vec<SpoolSlotHistoryEntry>>,
     pub logs: RwLock<Vec<DecryptedLogEntry>>,
     pub active_gcode_map: RwLock<Option<GcodeFilamentMap>>,
     pub print_assignment: RwLock<PrintAssignment>,
@@ -232,6 +235,7 @@ impl AppState {
             telegram_notified_ids: RwLock::new(HashSet::new()),
             active_print_claim: RwLock::new(None),
             spools: RwLock::new(Vec::new()),
+            slot_history: RwLock::new(Vec::new()),
             logs: RwLock::new(Vec::new()),
             active_gcode_map: RwLock::new(None),
             print_assignment: RwLock::new(PrintAssignment::SelfUser),
@@ -271,6 +275,7 @@ impl AppState {
         *self.groups.write().await = Vec::new();
         *self.group_members.write().await = Vec::new();
         *self.spools.write().await = Vec::new();
+        *self.slot_history.write().await = Vec::new();
         *self.logs.write().await = Vec::new();
         if let Some(uid) = clear_keyring_keys_for_user {
             for g in &prev_groups {
@@ -585,6 +590,7 @@ impl AppState {
             *self.anycubic_token.write().await = None;
             *self.group_members.write().await = Vec::new();
             *self.spools.write().await = Vec::new();
+            *self.slot_history.write().await = Vec::new();
             *self.logs.write().await = Vec::new();
             *self.active_print_claim.write().await = None;
             *self.pending_cloud_projects.write().await = Vec::new();
@@ -643,6 +649,10 @@ impl AppState {
         let _ = self.offline_queue.save_cached_spools(group_id, &spools);
         self.apply_pending_deductions_locally(&mut spools);
         *self.spools.write().await = spools;
+
+        if let Ok(history) = supa.fetch_spool_slot_history(group_id).await {
+            *self.slot_history.write().await = history;
+        }
 
         let encrypted_logs = supa.fetch_encrypted_logs(group_id).await?;
         let _ = self
@@ -858,6 +868,7 @@ impl AppState {
         project_id: &str,
         assignment: PrintAssignment,
         override_spool_id: Option<Uuid>,
+        slot_spool_overrides: Option<BTreeMap<u8, Uuid>>,
     ) -> Result<()> {
         let proj = {
             let guard = self.pending_cloud_projects.read().await;
@@ -887,6 +898,7 @@ impl AppState {
             .ok_or_else(|| anyhow!("Sblocca il gruppo prima di importare"))?;
 
         let spools = self.spools.read().await.clone();
+        let slot_history = self.slot_history.read().await.clone();
         let active_spools: Vec<Spool> = spools.iter().filter(|s| !s.archived).cloned().collect();
         if active_spools.is_empty() {
             return Err(anyhow!("Nessuna bobina attiva su cui registrare i grammi"));
@@ -909,42 +921,31 @@ impl AppState {
             PrintLogStatus::Completed
         };
 
-        let mut plans: Vec<SpoolDeductionPlan> = if let Some(sid) = override_spool_id {
-            let target = active_spools
-                .iter()
-                .find(|s| s.id == sid)
-                .cloned()
-                .ok_or_else(|| anyhow!("Bobina selezionata non trovata"))?;
-            let actual = round2(proj.used_grams.max(0.0));
-            let expected = round2(proj.estimated_grams.max(actual));
-            vec![SpoolDeductionPlan {
-                spool_id: target.id,
-                spool_name: target.name.clone(),
-                ace_slot: target.ace_slot,
-                expected_grams: expected,
-                actual_grams: actual,
-                saved_grams: round2((expected - actual).max(0.0)),
-                user_deductions: split_user_deductions(
-                    actual,
-                    assignment,
-                    sess.user_id,
-                    partner_uid,
-                ),
-            }]
-        } else if !proj.materials.is_empty() {
-            // Multi-color / multi-slot ACE Pro distribution: match 1-based mat.slot directly against spool.ace_slot
+        let mut plans: Vec<SpoolDeductionPlan> = if !proj.materials.is_empty() {
+            // Smart material + color + slot_history matching with optional per-slot user overrides
             let mut by_spool: BTreeMap<Uuid, (Spool, f64, f64)> = BTreeMap::new();
             for mat in &proj.materials {
                 if mat.counted_grams <= 0.01 && mat.estimated_grams <= 0.01 {
                     continue;
                 }
-                let matched = active_spools
-                    .iter()
-                    .find(|s| s.ace_slot == Some(mat.slot))
+                let matched = slot_spool_overrides
+                    .as_ref()
+                    .and_then(|map| map.get(&mat.slot))
+                    .and_then(|sid| active_spools.iter().find(|s| s.id == *sid))
                     .or_else(|| {
-                        active_spools
-                            .iter()
-                            .find(|s| s.material.eq_ignore_ascii_case(&mat.material_type))
+                        override_spool_id
+                            .and_then(|sid| active_spools.iter().find(|s| s.id == sid))
+                    })
+                    .or_else(|| {
+                        match_cloud_material_to_spool(
+                            mat.slot,
+                            &mat.material_type,
+                            &mat.color_hex,
+                            proj.created_at_ts,
+                            &active_spools,
+                            &slot_history,
+                        )
+                        .and_then(|res| active_spools.iter().find(|s| s.id == res.spool_id))
                     })
                     .unwrap_or(&active_spools[0]);
                 let entry = by_spool
@@ -954,7 +955,29 @@ impl AppState {
                 entry.2 += mat.counted_grams;
             }
             if by_spool.is_empty() && proj.used_grams > 0.01 {
-                let target = &active_spools[0];
+                let first_slot = proj.materials.first().map(|m| m.slot).unwrap_or(1);
+                let target = slot_spool_overrides
+                    .as_ref()
+                    .and_then(|map| map.get(&first_slot))
+                    .and_then(|sid| active_spools.iter().find(|s| s.id == *sid))
+                    .or_else(|| {
+                        override_spool_id
+                            .and_then(|sid| active_spools.iter().find(|s| s.id == sid))
+                    })
+                    .or_else(|| {
+                        proj.materials.first().and_then(|m| {
+                            match_cloud_material_to_spool(
+                                m.slot,
+                                &m.material_type,
+                                &m.color_hex,
+                                proj.created_at_ts,
+                                &active_spools,
+                                &slot_history,
+                            )
+                            .and_then(|res| active_spools.iter().find(|s| s.id == res.spool_id))
+                        })
+                    })
+                    .unwrap_or(&active_spools[0]);
                 by_spool.insert(
                     target.id,
                     (
@@ -985,43 +1008,105 @@ impl AppState {
                     }
                 })
                 .collect()
+        } else if let Some(sid) = override_spool_id.or_else(|| {
+            let slot_1based = proj.active_slot.unwrap_or(0) + 1;
+            slot_spool_overrides
+                .as_ref()
+                .and_then(|map| map.get(&slot_1based).copied())
+        }) {
+            let target = active_spools
+                .iter()
+                .find(|s| s.id == sid)
+                .cloned()
+                .ok_or_else(|| anyhow!("Bobina selezionata non trovata"))?;
+            let actual = round2(proj.used_grams.max(0.0));
+            let expected = round2(proj.estimated_grams.max(actual));
+            vec![SpoolDeductionPlan {
+                spool_id: target.id,
+                spool_name: target.name.clone(),
+                ace_slot: target.ace_slot,
+                expected_grams: expected,
+                actual_grams: actual,
+                saved_grams: round2((expected - actual).max(0.0)),
+                user_deductions: split_user_deductions(
+                    actual,
+                    assignment,
+                    sess.user_id,
+                    partner_uid,
+                ),
+            }]
         } else {
-            let slot_0based = proj.active_slot.unwrap_or(0);
-            compute_usage_deductions(
-                None,
+            let slot_1based = proj.active_slot.unwrap_or(0) + 1;
+            let matched = match_cloud_material_to_spool(
+                slot_1based,
+                "",
+                "",
+                proj.created_at_ts,
                 &active_spools,
-                status,
-                if status == PrintLogStatus::Cancelled {
-                    Some(proj.current_layer)
-                } else {
-                    None
-                },
-                proj.used_grams,
-                slot_0based,
-                assignment,
-                sess.user_id,
-                partner_uid,
+                &slot_history,
             )
+            .and_then(|res| active_spools.iter().find(|s| s.id == res.spool_id))
+            .unwrap_or(&active_spools[0]);
+            if proj.used_grams > 0.0 {
+                let actual = round2(proj.used_grams);
+                let expected = round2(proj.estimated_grams.max(actual));
+                vec![SpoolDeductionPlan {
+                    spool_id: matched.id,
+                    spool_name: matched.name.clone(),
+                    ace_slot: matched.ace_slot,
+                    expected_grams: expected,
+                    actual_grams: actual,
+                    saved_grams: round2((expected - actual).max(0.0)),
+                    user_deductions: split_user_deductions(
+                        actual,
+                        assignment,
+                        sess.user_id,
+                        partner_uid,
+                    ),
+                }]
+            } else {
+                Vec::new()
+            }
         };
 
         // Always emit at least one log plan even when used_grams == 0 (e.g. 0%-cancelled print)
         if plans.is_empty() {
-            let fallback_spool = proj
+            let slot_1based = proj
                 .materials
                 .first()
-                .and_then(|mat| {
-                    active_spools
-                        .iter()
-                        .find(|s| s.ace_slot == Some(mat.slot))
-                        .or_else(|| {
-                            active_spools
-                                .iter()
-                                .find(|s| s.material.eq_ignore_ascii_case(&mat.material_type))
-                        })
+                .map(|m| m.slot)
+                .unwrap_or_else(|| proj.active_slot.unwrap_or(0) + 1);
+            let fallback_spool = slot_spool_overrides
+                .as_ref()
+                .and_then(|map| map.get(&slot_1based))
+                .and_then(|sid| active_spools.iter().find(|s| s.id == *sid))
+                .or_else(|| {
+                    override_spool_id
+                        .and_then(|sid| active_spools.iter().find(|s| s.id == sid))
                 })
                 .or_else(|| {
-                    proj.active_slot
-                        .and_then(|sl| active_spools.iter().find(|s| s.ace_slot == Some(sl + 1)))
+                    proj.materials.first().and_then(|mat| {
+                        match_cloud_material_to_spool(
+                            mat.slot,
+                            &mat.material_type,
+                            &mat.color_hex,
+                            proj.created_at_ts,
+                            &active_spools,
+                            &slot_history,
+                        )
+                        .and_then(|res| active_spools.iter().find(|s| s.id == res.spool_id))
+                    })
+                })
+                .or_else(|| {
+                    match_cloud_material_to_spool(
+                        slot_1based,
+                        "",
+                        "",
+                        proj.created_at_ts,
+                        &active_spools,
+                        &slot_history,
+                    )
+                    .and_then(|res| active_spools.iter().find(|s| s.id == res.spool_id))
                 })
                 .unwrap_or(&active_spools[0]);
             let expected = round2(proj.estimated_grams.max(0.0));
@@ -1773,6 +1858,7 @@ impl AppState {
         let cloud_printers = self.cloud_printers.read().await.clone();
         let active_print_claim = self.active_print_claim.read().await.clone();
         let spools = self.spools.read().await.clone();
+        let slot_history = self.slot_history.read().await.clone();
         let logs = self.logs.read().await.clone();
         let telemetry = self.telemetry_rx.borrow().clone();
         let anycubic_token_expired = telemetry.token_expired;
@@ -1823,6 +1909,7 @@ impl AppState {
             pending_cloud_projects,
             active_print_claim,
             spools,
+            slot_history,
             logs,
             telemetry,
             active_gcode_map,
@@ -1989,15 +2076,25 @@ impl AppState {
                             let pid = parts[2];
                             let res = match action {
                                 "self" => state
-                                    .import_cloud_project(pid, PrintAssignment::SelfUser, None)
+                                    .import_cloud_project(pid, PrintAssignment::SelfUser, None, None)
                                     .await
                                     .map(|_| "✅ Assegnata a te!"),
                                 "partner" => state
-                                    .import_cloud_project(pid, PrintAssignment::PartnerUser, None)
+                                    .import_cloud_project(
+                                        pid,
+                                        PrintAssignment::PartnerUser,
+                                        None,
+                                        None,
+                                    )
                                     .await
                                     .map(|_| "✅ Assegnata al tuo amico!"),
                                 "split5050" => state
-                                    .import_cloud_project(pid, PrintAssignment::Split5050, None)
+                                    .import_cloud_project(
+                                        pid,
+                                        PrintAssignment::Split5050,
+                                        None,
+                                        None,
+                                    )
                                     .await
                                     .map(|_| "✅ Divisa 50/50!"),
                                 "dismiss" => state
@@ -2277,6 +2374,7 @@ mod tests {
             telegram_notified_ids: RwLock::new(HashSet::new()),
             active_print_claim: RwLock::new(None),
             spools: RwLock::new(Vec::new()),
+            slot_history: RwLock::new(Vec::new()),
             logs: RwLock::new(Vec::new()),
             active_gcode_map: RwLock::new(None),
             print_assignment: RwLock::new(PrintAssignment::SelfUser),
@@ -2690,7 +2788,7 @@ mod tests {
         }];
 
         state
-            .import_cloud_project("proj-0g", PrintAssignment::SelfUser, None)
+            .import_cloud_project("proj-0g", PrintAssignment::SelfUser, None, None)
             .await
             .expect("0g import must succeed");
 
@@ -2905,7 +3003,7 @@ mod tests {
 
         // 1st import + flush -> sync_from_remote must NOT self-deadlock on active_group
         state
-            .import_cloud_project("proj-dl-1", PrintAssignment::SelfUser, None)
+            .import_cloud_project("proj-dl-1", PrintAssignment::SelfUser, None, None)
             .await
             .unwrap();
         let flush1 = tokio::time::timeout(
@@ -2918,7 +3016,7 @@ mod tests {
 
         // 2nd import + flush + snapshot -> must remain responsive without any lock contention
         state
-            .import_cloud_project("proj-dl-2", PrintAssignment::SelfUser, None)
+            .import_cloud_project("proj-dl-2", PrintAssignment::SelfUser, None, None)
             .await
             .unwrap();
         let flush2 = tokio::time::timeout(
@@ -2935,6 +3033,193 @@ mod tests {
         )
         .await;
         assert!(snap_res.is_ok(), "snapshot() hung after flush");
+        let _ = std::fs::remove_file(tmp);
+    }
+
+    #[tokio::test]
+    async fn import_cloud_project_multicolor_uses_per_slot_overrides_and_deducts_both_spools() {
+        let tmp = std::env::temp_dir().join(format!("spoolsplit_mcov_{}.db", Uuid::new_v4()));
+        let state = test_state("http://127.0.0.1:1".to_string(), &tmp);
+
+        let user_id = Uuid::new_v4();
+        let partner_id = Uuid::new_v4();
+        let group_id = Uuid::new_v4();
+        let spool_black_id = Uuid::new_v4();
+        let spool_yellow_id = Uuid::new_v4();
+
+        state
+            .supabase
+            .read()
+            .await
+            .set_session(Some(AuthSession {
+                access_token: "eyJhbGciOiJIUzI1NiJ9.valid.sig".to_string(),
+                refresh_token: "ref".to_string(),
+                expires_at: Utc::now() + ChronoDuration::hours(1),
+                user_id,
+                email: "marco@example.com".to_string(),
+            }))
+            .await;
+        *state.session.write().await = state.supabase.read().await.get_session().await;
+        *state.cipher.write().await = Some(
+            GroupCipher::derive_key("secret-pass", "c2FsdHNhbHRzYWx0c2FsdA==").unwrap(),
+        );
+        *state.active_group.write().await = Some(GroupRecord {
+            id: group_id,
+            name: "Kobra 3".to_string(),
+            invite_code: "MCOV1234".to_string(),
+            kdf_salt: "c2FsdHNhbHRzYWx0c2FsdA==".to_string(),
+            key_canary: None,
+            key_canary_nonce: None,
+            created_by: user_id,
+            created_at: Utc::now(),
+            encrypted_anycubic_token: None,
+            anycubic_token_nonce: None,
+            anycubic_token_updated_at: None,
+            selected_printer_id: None,
+            connected_printer_name: None,
+            connected_printer_online: false,
+            ace_slots_snapshot: Vec::new(),
+            dismissed_cloud_ids: Vec::new(),
+            history_since_ts: 1_796_922_045,
+        });
+        *state.group_members.write().await = vec![
+            GroupMemberRecord {
+                group_id,
+                user_id,
+                display_name: "Marco".to_string(),
+                role: "owner".to_string(),
+                joined_at: Utc::now(),
+            },
+            GroupMemberRecord {
+                group_id,
+                user_id: partner_id,
+                display_name: "Amico".to_string(),
+                role: "member".to_string(),
+                joined_at: Utc::now(),
+            },
+        ];
+        *state.spools.write().await = vec![
+            Spool {
+                id: spool_black_id,
+                group_id,
+                name: "ACE #1 · PETG Nero".to_string(),
+                material: "PETG".to_string(),
+                color_hex: "#212721".to_string(),
+                initial_total_grams: 1000.0,
+                ace_slot: Some(1),
+                last_ace_slot: Some(1),
+                ace_sku: None,
+                source: "ace_auto".to_string(),
+                low_threshold_grams: 50.0,
+                archived: false,
+                needs_setup: false,
+                partner_reserved_remaining: None,
+                cost_eur: None,
+                updated_at: Utc::now(),
+                quotas: vec![
+                    SpoolQuota {
+                        id: Uuid::new_v4(),
+                        spool_id: spool_black_id,
+                        user_id,
+                        display_name: "Marco".to_string(),
+                        initial_grams: 500.0,
+                        remaining_grams: 500.0,
+                        updated_at: Utc::now(),
+                    },
+                    SpoolQuota {
+                        id: Uuid::new_v4(),
+                        spool_id: spool_black_id,
+                        user_id: partner_id,
+                        display_name: "Amico".to_string(),
+                        initial_grams: 500.0,
+                        remaining_grams: 500.0,
+                        updated_at: Utc::now(),
+                    },
+                ],
+            },
+            Spool {
+                id: spool_yellow_id,
+                group_id,
+                name: "ACE #2 · PETG Giallo".to_string(),
+                material: "PETG".to_string(),
+                color_hex: "#FFEC3D".to_string(),
+                initial_total_grams: 1000.0,
+                ace_slot: Some(2),
+                last_ace_slot: Some(2),
+                ace_sku: None,
+                source: "ace_auto".to_string(),
+                low_threshold_grams: 50.0,
+                archived: false,
+                needs_setup: false,
+                partner_reserved_remaining: None,
+                cost_eur: None,
+                updated_at: Utc::now(),
+                quotas: vec![
+                    SpoolQuota {
+                        id: Uuid::new_v4(),
+                        spool_id: spool_yellow_id,
+                        user_id,
+                        display_name: "Marco".to_string(),
+                        initial_grams: 500.0,
+                        remaining_grams: 500.0,
+                        updated_at: Utc::now(),
+                    },
+                    SpoolQuota {
+                        id: Uuid::new_v4(),
+                        spool_id: spool_yellow_id,
+                        user_id: partner_id,
+                        display_name: "Amico".to_string(),
+                        initial_grams: 500.0,
+                        remaining_grams: 500.0,
+                        updated_at: Utc::now(),
+                    },
+                ],
+            },
+        ];
+
+        *state.pending_cloud_projects.write().await = vec![CloudProjectRecord {
+            project_id: "proj-mc-ov".to_string(),
+            filename: "bicolor.gcode".to_string(),
+            state: PrinterState::Completed,
+            current_layer: 100,
+            total_layers: 100,
+            progress_pct: 100.0,
+            estimated_grams: 30.0,
+            used_grams: 30.0,
+            created_at_ts: 1_798_900_000,
+            materials: vec![
+                crate::printer::anycubic_cloud::CloudMaterialUsage {
+                    slot: 1,
+                    material_type: "PETG".to_string(),
+                    color_hex: "#212721".to_string(),
+                    estimated_grams: 12.0,
+                    counted_grams: 12.0,
+                },
+                crate::printer::anycubic_cloud::CloudMaterialUsage {
+                    slot: 3,
+                    material_type: "PETG".to_string(),
+                    color_hex: "#FFEC3D".to_string(),
+                    estimated_grams: 18.0,
+                    counted_grams: 18.0,
+                },
+            ],
+            active_slot: Some(0),
+        }];
+
+        let mut overrides = BTreeMap::new();
+        overrides.insert(3u8, spool_yellow_id);
+
+        state
+            .import_cloud_project("proj-mc-ov", PrintAssignment::SelfUser, None, Some(overrides))
+            .await
+            .expect("multicolor import must succeed");
+
+        let spools = state.spools.read().await.clone();
+        let black = spools.iter().find(|s| s.id == spool_black_id).unwrap();
+        let yellow = spools.iter().find(|s| s.id == spool_yellow_id).unwrap();
+        assert_eq!(black.quota_for_user(user_id).unwrap().remaining_grams, 488.0);
+        assert_eq!(yellow.quota_for_user(user_id).unwrap().remaining_grams, 482.0);
+        assert_eq!(state.offline_queue.pending_count().unwrap(), 2);
         let _ = std::fs::remove_file(tmp);
     }
 }

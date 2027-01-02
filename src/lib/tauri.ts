@@ -154,6 +154,7 @@ export const api = {
     projectId: string;
     assignment: PrintAssignment;
     spoolId: string | null;
+    slotSpoolOverrides?: Record<number, string> | null;
   }) => invoke<BootstrapSnapshot>("import_cloud_project", args),
   dismissCloudProject: (projectId: string) =>
     invoke<BootstrapSnapshot>("dismiss_cloud_project", { projectId }),

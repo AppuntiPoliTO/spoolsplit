@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import {
+  ArrowRight,
   Cloud,
   Download,
   History,
@@ -10,9 +11,19 @@ import {
   Undo2,
   X,
 } from "lucide-react";
-import type { BootstrapSnapshot, DecryptedLogEntry, PrintAssignment } from "../types";
+import type {
+  BootstrapSnapshot,
+  CloudProjectRecord,
+  DecryptedLogEntry,
+  PrintAssignment,
+} from "../types";
 import { api } from "../lib/tauri";
 import { formatUserError } from "../lib/errors";
+import {
+  matchCloudMaterialToSpool,
+  spoolRemainingGrams,
+  type SpoolMatchConfidence,
+} from "../lib/spoolMatch";
 
 interface LogsViewProps {
   snapshot: BootstrapSnapshot;
@@ -33,6 +44,7 @@ export function LogsView({ snapshot, onUpdated, onRequestUnlock }: LogsViewProps
   const [cloudBusyId, setCloudBusyId] = useState<string | null>(null);
   const [refreshingCloud, setRefreshingCloud] = useState(false);
   const [spoolOverrides, setSpoolOverrides] = useState<Record<string, string>>({});
+  const [slotOverrides, setSlotOverrides] = useState<Record<string, Record<number, string>>>({});
   const [undoingId, setUndoingId] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
@@ -73,6 +85,18 @@ export function LogsView({ snapshot, onUpdated, onRequestUnlock }: LogsViewProps
     snapshot.group_members.find((m) => m.user_id !== snapshot.session_user_id)?.display_name ??
     "Amico";
   const activeSpools = snapshot.spools.filter((s) => !s.archived);
+  const aceSpools = useMemo(
+    () =>
+      activeSpools
+        .filter((s) => s.ace_slot !== null)
+        .sort((a, b) => (a.ace_slot ?? 99) - (b.ace_slot ?? 99)),
+    [activeSpools],
+  );
+  const shelfSpools = useMemo(
+    () => activeSpools.filter((s) => s.ace_slot === null),
+    [activeSpools],
+  );
+  const slotHistory = snapshot.slot_history ?? [];
   const pendingCloud = snapshot.pending_cloud_projects ?? [];
 
   const withTimeout = <T,>(promise: Promise<T>, ms: number, msg: string): Promise<T> =>
@@ -108,17 +132,53 @@ export function LogsView({ snapshot, onUpdated, onRequestUnlock }: LogsViewProps
     }
   };
 
-  const handleImportCloud = async (projectId: string, assignment: PrintAssignment) => {
+  const handleImportCloud = async (proj: CloudProjectRecord, assignment: PrintAssignment) => {
     setErr(null);
-    setCloudBusyId(projectId);
+    setCloudBusyId(proj.project_id);
     try {
-      const override = spoolOverrides[projectId] || null;
+      let resolvedSlotOverrides: Record<number, string> | null = null;
+      let resolvedSingleSpool: string | null = null;
+
+      if (proj.materials.length > 0) {
+        const map: Record<number, string> = {};
+        const projOverrides = slotOverrides[proj.project_id] ?? {};
+        for (const m of proj.materials) {
+          const autoMatch = matchCloudMaterialToSpool({
+            slot: m.slot,
+            materialType: m.material_type,
+            colorHex: m.color_hex,
+            printTs: proj.created_at_ts,
+            activeSpools,
+            slotHistory,
+          });
+          const picked = projOverrides[m.slot] || autoMatch?.spoolId;
+          if (picked) {
+            map[m.slot] = picked;
+          }
+        }
+        if (Object.keys(map).length > 0) {
+          resolvedSlotOverrides = map;
+        }
+      } else {
+        const fallbackSlot = (proj.active_slot ?? 0) + 1;
+        const autoMatch = matchCloudMaterialToSpool({
+          slot: fallbackSlot,
+          materialType: "",
+          colorHex: "",
+          printTs: proj.created_at_ts,
+          activeSpools,
+          slotHistory,
+        });
+        resolvedSingleSpool = spoolOverrides[proj.project_id] || autoMatch?.spoolId || null;
+      }
+
       onUpdated(
         await withTimeout(
           api.importCloudProject({
-            projectId,
+            projectId: proj.project_id,
             assignment,
-            spoolId: override,
+            spoolId: resolvedSingleSpool,
+            slotSpoolOverrides: resolvedSlotOverrides,
           }),
           15000,
           "Timeout registrazione stampa (15s): riprova.",
@@ -274,6 +334,67 @@ export function LogsView({ snapshot, onUpdated, onRequestUnlock }: LogsViewProps
             {pendingCloud.map((proj) => {
               const busy = cloudBusyId === proj.project_id;
               const isCancelled = proj.state === "cancelled";
+              const fallbackSlot = (proj.active_slot ?? 0) + 1;
+              const singleAutoMatch =
+                proj.materials.length === 0
+                  ? matchCloudMaterialToSpool({
+                      slot: fallbackSlot,
+                      materialType: "",
+                      colorHex: "",
+                      printTs: proj.created_at_ts,
+                      activeSpools,
+                      slotHistory,
+                    })
+                  : null;
+              const singleSelectedId =
+                spoolOverrides[proj.project_id] || singleAutoMatch?.spoolId || "";
+
+              const confidenceBadge = (
+                conf: SpoolMatchConfidence | undefined,
+                targetAceSlot: number | null,
+                isManual: boolean,
+              ) => {
+                if (isManual) {
+                  return {
+                    label: "Scelta manuale",
+                    bg: "var(--accent-soft)",
+                    fg: "var(--accent)",
+                  };
+                }
+                switch (conf) {
+                  case "exact_history_match":
+                    return { label: "Storico ACE", bg: "var(--ok-soft)", fg: "var(--ok)" };
+                  case "exact_slot_and_color":
+                    return { label: "Match esatto", bg: "var(--ok-soft)", fg: "var(--ok)" };
+                  case "moved_slot":
+                    return {
+                      label: targetAceSlot ? `Spostata su ACE #${targetAceSlot}` : "Spostata",
+                      bg: "var(--accent-soft)",
+                      fg: "var(--accent)",
+                    };
+                  case "shelf_match":
+                    return { label: "Su Scaffale", bg: "var(--surface)", fg: "var(--ink-2)" };
+                  case "similar_color":
+                    return {
+                      label: "Colore simile",
+                      bg: "var(--accent-soft)",
+                      fg: "var(--accent)",
+                    };
+                  case "ambiguous_duplicate":
+                    return {
+                      label: "2+ bobine simili · verifica",
+                      bg: "var(--warn-soft)",
+                      fg: "var(--warn)",
+                    };
+                  default:
+                    return {
+                      label: "Controlla bobina",
+                      bg: "var(--warn-soft)",
+                      fg: "var(--warn)",
+                    };
+                }
+              };
+
               return (
                 <div
                   key={proj.project_id}
@@ -308,45 +429,147 @@ export function LogsView({ snapshot, onUpdated, onRequestUnlock }: LogsViewProps
                       </div>
                     </div>
 
-                    <select
-                      aria-label={`Bobina per ${proj.filename}`}
-                      value={spoolOverrides[proj.project_id] ?? ""}
-                      onChange={(e) =>
-                        setSpoolOverrides((prev) => ({
-                          ...prev,
-                          [proj.project_id]: e.target.value,
-                        }))
-                      }
-                      className="rounded-lg apple-surface px-2.5 py-1 text-[11px]"
-                    >
-                      <option value="">Auto ACE ({proj.materials.length > 1 ? "multicolore" : "slot"})</option>
-                      {activeSpools.map((s) => (
-                        <option key={s.id} value={s.id}>
-                          {s.ace_slot ? `ACE #${s.ace_slot} · ` : ""}{s.name}
-                        </option>
-                      ))}
-                    </select>
+                    {proj.materials.length === 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <select
+                          aria-label={`Bobina per ${proj.filename}`}
+                          value={singleSelectedId}
+                          onChange={(e) =>
+                            setSpoolOverrides((prev) => ({
+                              ...prev,
+                              [proj.project_id]: e.target.value,
+                            }))
+                          }
+                          className="rounded-lg apple-surface px-2.5 py-1 text-[11px]"
+                        >
+                          {aceSpools.length > 0 && (
+                            <optgroup label="Montate in ACE Pro">
+                              {aceSpools.map((s) => (
+                                <option key={s.id} value={s.id}>
+                                  ACE #{s.ace_slot} · {s.name} ({spoolRemainingGrams(s).toFixed(0)}g)
+                                </option>
+                              ))}
+                            </optgroup>
+                          )}
+                          {shelfSpools.length > 0 && (
+                            <optgroup label="Su Scaffale">
+                              {shelfSpools.map((s) => (
+                                <option key={s.id} value={s.id}>
+                                  Scaffale · {s.name} ({spoolRemainingGrams(s).toFixed(0)}g)
+                                </option>
+                              ))}
+                            </optgroup>
+                          )}
+                        </select>
+                      </div>
+                    )}
                   </div>
 
                   {proj.materials.length > 0 && (
-                    <div className="flex flex-wrap gap-1.5">
-                      {proj.materials.map((m, idx) => (
-                        <span
-                          key={`${proj.project_id}-m-${idx}`}
-                          className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] apple-surface"
-                        >
-                          {m.color_hex && (
-                            <span
-                              className="w-2.5 h-2.5 rounded-full border"
-                              style={{
-                                backgroundColor: m.color_hex,
-                                borderColor: "var(--hairline-strong)",
-                              }}
+                    <div className="space-y-1.5">
+                      {proj.materials.map((m, idx) => {
+                        const manualId = slotOverrides[proj.project_id]?.[m.slot];
+                        const autoMatch = matchCloudMaterialToSpool({
+                          slot: m.slot,
+                          materialType: m.material_type,
+                          colorHex: m.color_hex,
+                          printTs: proj.created_at_ts,
+                          activeSpools,
+                          slotHistory,
+                        });
+                        const resolvedId = manualId || autoMatch?.spoolId || "";
+                        const targetSpool = activeSpools.find((s) => s.id === resolvedId) ?? null;
+                        const badge = confidenceBadge(
+                          autoMatch?.confidence,
+                          targetSpool?.ace_slot ?? null,
+                          Boolean(manualId),
+                        );
+
+                        return (
+                          <div
+                            key={`${proj.project_id}-m-${idx}`}
+                            className="flex flex-wrap items-center gap-2 rounded-lg px-2.5 py-1.5 apple-surface text-[11px]"
+                          >
+                            <span className="inline-flex items-center gap-1.5 font-medium shrink-0">
+                              {m.color_hex && (
+                                <span
+                                  className="w-2.5 h-2.5 rounded-full border shrink-0"
+                                  style={{
+                                    backgroundColor: m.color_hex,
+                                    borderColor: "var(--hairline-strong)",
+                                  }}
+                                />
+                              )}
+                              <span>
+                                Slot {m.slot}: {m.material_type}
+                              </span>
+                              <span className="tabular-nums font-semibold">
+                                · {m.counted_grams.toFixed(1)}g
+                              </span>
+                            </span>
+
+                            <ArrowRight
+                              className="w-3 h-3 shrink-0"
+                              style={{ color: "var(--ink-3)" }}
+                              aria-hidden="true"
                             />
-                          )}
-                          Slot {m.slot}: {m.material_type} · {m.counted_grams.toFixed(1)}g
-                        </span>
-                      ))}
+
+                            <div className="inline-flex items-center gap-1.5 min-w-0 flex-1">
+                              {targetSpool && (
+                                <span
+                                  className="w-2.5 h-2.5 rounded-full border shrink-0"
+                                  style={{
+                                    backgroundColor: targetSpool.color_hex,
+                                    borderColor: "var(--hairline-strong)",
+                                  }}
+                                  aria-hidden="true"
+                                />
+                              )}
+                              <select
+                                aria-label={`Bobina destinataria Slot ${m.slot} per ${proj.filename}`}
+                                value={resolvedId}
+                                onChange={(e) => {
+                                  const nextVal = e.target.value;
+                                  setSlotOverrides((prev) => ({
+                                    ...prev,
+                                    [proj.project_id]: {
+                                      ...(prev[proj.project_id] ?? {}),
+                                      [m.slot]: nextVal,
+                                    },
+                                  }));
+                                }}
+                                className="rounded-md apple-well px-2 py-0.5 text-[11px] font-medium max-w-full truncate cursor-pointer"
+                              >
+                                {aceSpools.length > 0 && (
+                                  <optgroup label="Montate in ACE Pro">
+                                    {aceSpools.map((s) => (
+                                      <option key={s.id} value={s.id}>
+                                        ACE #{s.ace_slot} · {s.name} ({spoolRemainingGrams(s).toFixed(0)}g)
+                                      </option>
+                                    ))}
+                                  </optgroup>
+                                )}
+                                {shelfSpools.length > 0 && (
+                                  <optgroup label="Su Scaffale">
+                                    {shelfSpools.map((s) => (
+                                      <option key={s.id} value={s.id}>
+                                        Scaffale · {s.name} ({spoolRemainingGrams(s).toFixed(0)}g)
+                                      </option>
+                                    ))}
+                                  </optgroup>
+                                )}
+                              </select>
+                            </div>
+
+                            <span
+                              className="px-2 py-0.5 rounded-full text-[10px] font-medium shrink-0"
+                              style={{ backgroundColor: badge.bg, color: badge.fg }}
+                            >
+                              {badge.label}
+                            </span>
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
 
@@ -354,7 +577,7 @@ export function LogsView({ snapshot, onUpdated, onRequestUnlock }: LogsViewProps
                     <button
                       type="button"
                       disabled={busy}
-                      onClick={() => handleImportCloud(proj.project_id, "self_user")}
+                      onClick={() => handleImportCloud(proj, "self_user")}
                       className="tactile-btn px-2.5 py-1 rounded-lg font-semibold cursor-pointer disabled:opacity-50"
                       style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
                     >
@@ -363,7 +586,7 @@ export function LogsView({ snapshot, onUpdated, onRequestUnlock }: LogsViewProps
                     <button
                       type="button"
                       disabled={busy}
-                      onClick={() => handleImportCloud(proj.project_id, "partner_user")}
+                      onClick={() => handleImportCloud(proj, "partner_user")}
                       className="tactile-btn px-2.5 py-1 rounded-lg apple-surface font-medium cursor-pointer disabled:opacity-50"
                     >
                       Di {partnerName}
@@ -371,7 +594,7 @@ export function LogsView({ snapshot, onUpdated, onRequestUnlock }: LogsViewProps
                     <button
                       type="button"
                       disabled={busy}
-                      onClick={() => handleImportCloud(proj.project_id, "split5050")}
+                      onClick={() => handleImportCloud(proj, "split5050")}
                       className="tactile-btn px-2.5 py-1 rounded-lg apple-surface font-medium cursor-pointer disabled:opacity-50"
                     >
                       50 / 50

@@ -1058,6 +1058,13 @@ pub async fn undo_print_log(
         .encrypt_json(&undo_payload, aad.as_bytes())
         .map_err(|e| e.to_string())?;
 
+    let cached_cloud_pid = state
+        .offline_queue
+        .load_cached_logs(group.id)
+        .ok()
+        .and_then(|rows| rows.into_iter().find(|r| r.id == target.id))
+        .and_then(|r| r.cloud_project_id);
+
     let supa = state.supabase.read().await.clone();
     supa.undo_print_log(
         Uuid::new_v4(),
@@ -1071,6 +1078,12 @@ pub async fn undo_print_log(
     )
     .await
     .map_err(|e| e.to_string())?;
+
+    if let Some(pid) = cached_cloud_pid {
+        state.recently_handled_cloud_ids.write().await.remove(&pid);
+    } else {
+        state.recently_handled_cloud_ids.write().await.clear();
+    }
 
     state
         .sync_from_remote(group.id)
@@ -1691,6 +1704,7 @@ pub async fn import_cloud_project(
     project_id: String,
     assignment: PrintAssignment,
     spool_id: Option<String>,
+    slot_spool_overrides: Option<std::collections::BTreeMap<u8, String>>,
 ) -> Result<BootstrapSnapshot, String> {
     let parsed_spool = match spool_id {
         Some(s) if !s.trim().is_empty() => {
@@ -1698,8 +1712,22 @@ pub async fn import_cloud_project(
         }
         _ => None,
     };
+    let parsed_slot_overrides = match slot_spool_overrides {
+        Some(map) if !map.is_empty() => {
+            let mut out = std::collections::BTreeMap::new();
+            for (slot, id_str) in map {
+                let trimmed = id_str.trim();
+                if !trimmed.is_empty() {
+                    let uid = Uuid::parse_str(trimmed).map_err(|e| e.to_string())?;
+                    out.insert(slot, uid);
+                }
+            }
+            (!out.is_empty()).then_some(out)
+        }
+        _ => None,
+    };
     state
-        .import_cloud_project(&project_id, assignment, parsed_spool)
+        .import_cloud_project(&project_id, assignment, parsed_spool, parsed_slot_overrides)
         .await
         .map_err(|e| e.to_string())?;
     let snap = state.snapshot().await;

@@ -240,6 +240,15 @@ export interface LowQuotaAlert {
   message: string;
 }
 
+export interface SpoolSlotHistoryEntry {
+  id: string;
+  group_id: string;
+  spool_id: string;
+  ace_slot: number;
+  mounted_at: string;
+  unmounted_at: string | null;
+}
+
 export interface BootstrapSnapshot {
   settings: AppSettings;
   session_email: string | null;
@@ -256,6 +265,7 @@ export interface BootstrapSnapshot {
   pending_cloud_projects: CloudProjectRecord[];
   active_print_claim: ActivePrintClaim | null;
   spools: Spool[];
+  slot_history: SpoolSlotHistoryEntry[];
   logs: DecryptedLogEntry[];
   telemetry: PrinterTelemetry;
   active_gcode_map: GcodeFilamentMap | null;

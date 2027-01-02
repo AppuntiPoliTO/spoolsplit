@@ -112,6 +112,37 @@ pub struct FriendBalanceSummary {
     pub per_spool_debts: Vec<FriendSpoolDebt>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SpoolSlotHistoryEntry {
+    pub id: Uuid,
+    pub group_id: Uuid,
+    pub spool_id: Uuid,
+    pub ace_slot: u8,
+    pub mounted_at: DateTime<Utc>,
+    #[serde(default)]
+    pub unmounted_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SpoolMatchConfidence {
+    ExactHistoryMatch,
+    ExactSlotAndColor,
+    MovedSlot,
+    ShelfMatch,
+    SimilarColor,
+    AmbiguousDuplicate,
+    SlotFallback,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SpoolMatchResult {
+    pub spool_id: Uuid,
+    pub confidence: SpoolMatchConfidence,
+    pub color_distance: Option<f64>,
+    pub ambiguous_count: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AceSyncAction {
     MoveToShelf {
@@ -715,6 +746,152 @@ fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
     Some((r, g, b))
 }
 
+fn rank_color_candidates<'a>(
+    pool: &[&'a Spool],
+    slot: u8,
+    mat_norm: &str,
+    has_mat: bool,
+    color_hex: &str,
+    max_dist: f64,
+) -> Vec<(&'a Spool, f64)> {
+    let mut candidates: Vec<(&'a Spool, f64)> = pool
+        .iter()
+        .copied()
+        .filter(|s| !has_mat || s.material.trim().eq_ignore_ascii_case(mat_norm))
+        .filter_map(|s| {
+            let d = color_distance(&s.color_hex, color_hex);
+            (d <= max_dist).then_some((s, d))
+        })
+        .collect();
+
+    candidates.sort_by_key(|(s, d)| {
+        let loc_rank = if s.ace_slot == Some(slot) {
+            0u8
+        } else if s.ace_slot.is_some() {
+            1u8
+        } else if s.last_ace_slot == Some(slot) {
+            2u8
+        } else {
+            3u8
+        };
+        (loc_rank, (*d * 100.0).round() as i64, std::cmp::Reverse(s.updated_at))
+    });
+    candidates
+}
+
+/// Resolves a Cloud print material/slot reading against active spools (ACE + Shelf) and
+/// slot mounting intervals (`spool_slot_history`), preferring historical exact mounts, then
+/// material + color match across moved/shelf spools, and flagging ambiguous duplicates.
+pub fn match_cloud_material_to_spool(
+    slot: u8,
+    material_type: &str,
+    color_hex: &str,
+    print_ts: i64,
+    active_spools: &[Spool],
+    slot_history: &[SpoolSlotHistoryEntry],
+) -> Option<SpoolMatchResult> {
+    let pool: Vec<&Spool> = active_spools.iter().filter(|s| !s.archived).collect();
+    if pool.is_empty() {
+        return None;
+    }
+
+    let mat_norm = material_type.trim();
+    let has_mat = !mat_norm.is_empty();
+    let has_valid_color = parse_hex_rgb(color_hex).is_some();
+
+    // Tier 0: Exact ACE slot mount interval around print timestamp (disambiguates identical spools)
+    if print_ts > 0 {
+        let mut hist_matches: Vec<&SpoolSlotHistoryEntry> = slot_history
+            .iter()
+            .filter(|h| {
+                h.ace_slot == slot
+                    && h.mounted_at.timestamp() <= print_ts + 300
+                    && h.unmounted_at
+                        .map(|u| print_ts <= u.timestamp() + 600)
+                        .unwrap_or(true)
+            })
+            .collect();
+        hist_matches.sort_by_key(|h| std::cmp::Reverse(h.mounted_at));
+
+        for h in hist_matches {
+            if let Some(sp) = pool.iter().copied().find(|s| s.id == h.spool_id) {
+                let mat_ok = !has_mat || sp.material.trim().eq_ignore_ascii_case(mat_norm);
+                let dist_opt = has_valid_color.then(|| color_distance(&sp.color_hex, color_hex));
+                let color_ok = dist_opt.map(|d| d <= 95.0).unwrap_or(true);
+                if mat_ok && color_ok {
+                    return Some(SpoolMatchResult {
+                        spool_id: sp.id,
+                        confidence: SpoolMatchConfidence::ExactHistoryMatch,
+                        color_distance: dist_opt.map(round2),
+                        ambiguous_count: 1,
+                    });
+                }
+            }
+        }
+    }
+
+    // Tier 1 (ΔRGB <= 45) & Tier 2 (ΔRGB <= 95): Match by material + color across ACE & Shelf
+    if has_valid_color {
+        for (tier_idx, max_dist) in [45.0_f64, 95.0_f64].into_iter().enumerate() {
+            let candidates =
+                rank_color_candidates(&pool, slot, mat_norm, has_mat, color_hex, max_dist);
+            if let Some(&(best, dist)) = candidates.first() {
+                let confidence = if candidates.len() > 1 {
+                    SpoolMatchConfidence::AmbiguousDuplicate
+                } else if tier_idx == 0 {
+                    if best.ace_slot == Some(slot) {
+                        SpoolMatchConfidence::ExactSlotAndColor
+                    } else if best.ace_slot.is_some() {
+                        SpoolMatchConfidence::MovedSlot
+                    } else {
+                        SpoolMatchConfidence::ShelfMatch
+                    }
+                } else {
+                    SpoolMatchConfidence::SimilarColor
+                };
+                return Some(SpoolMatchResult {
+                    spool_id: best.id,
+                    confidence,
+                    color_distance: Some(round2(dist)),
+                    ambiguous_count: candidates.len(),
+                });
+            }
+        }
+    }
+
+    // Tier 3: Safe fallback when Cloud color is missing or doesn't match any spool
+    let fallback = pool
+        .iter()
+        .copied()
+        .find(|s| {
+            s.ace_slot == Some(slot) && (!has_mat || s.material.trim().eq_ignore_ascii_case(mat_norm))
+        })
+        .or_else(|| pool.iter().copied().find(|s| s.ace_slot == Some(slot)))
+        .or_else(|| {
+            pool.iter().copied().find(|s| {
+                s.last_ace_slot == Some(slot)
+                    && (!has_mat || s.material.trim().eq_ignore_ascii_case(mat_norm))
+            })
+        })
+        .or_else(|| {
+            has_mat
+                .then(|| {
+                    pool.iter()
+                        .copied()
+                        .find(|s| s.material.trim().eq_ignore_ascii_case(mat_norm))
+                })
+                .flatten()
+        })
+        .unwrap_or(pool[0]);
+
+    Some(SpoolMatchResult {
+        spool_id: fallback.id,
+        confidence: SpoolMatchConfidence::SlotFallback,
+        color_distance: None,
+        ambiguous_count: 1,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1035,5 +1212,147 @@ mod tests {
         assert_eq!(balance.net_grams_owed_to_me, -100.0);
         assert_eq!(balance.net_eur_owed_to_me, -2.0);
         assert_eq!(balance.per_spool_debts[0].amount_eur, Some(2.0));
+    }
+
+    #[test]
+    fn cloud_material_matches_moved_yellow_spool_from_slot_1_to_slot_2() {
+        let me = Uuid::new_v4();
+        let partner = Uuid::new_v4();
+
+        let mut black_slot1 = sample_spool(me, partner, 500.0, 500.0, 1);
+        black_slot1.name = "ACE #1 · PETG Nero".to_string();
+        black_slot1.material = "PETG".to_string();
+        black_slot1.color_hex = "#212721".to_string();
+
+        let mut yellow_slot2 = sample_spool(me, partner, 500.0, 500.0, 2);
+        yellow_slot2.name = "ACE #2 · PETG Giallo".to_string();
+        yellow_slot2.material = "PETG".to_string();
+        yellow_slot2.color_hex = "#FFEC3D".to_string();
+        yellow_slot2.last_ace_slot = Some(1);
+
+        let res = match_cloud_material_to_spool(
+            1,
+            "PETG",
+            "#FFEC3D",
+            1_798_900_000,
+            &[black_slot1, yellow_slot2.clone()],
+            &[],
+        )
+        .unwrap();
+
+        assert_eq!(res.spool_id, yellow_slot2.id);
+        assert_eq!(res.confidence, SpoolMatchConfidence::MovedSlot);
+        assert_eq!(res.color_distance, Some(0.0));
+    }
+
+    #[test]
+    fn cloud_material_matches_shelf_spool_by_color_and_material() {
+        let me = Uuid::new_v4();
+        let partner = Uuid::new_v4();
+
+        let mut black_slot1 = sample_spool(me, partner, 500.0, 500.0, 1);
+        black_slot1.material = "PETG".to_string();
+        black_slot1.color_hex = "#212721".to_string();
+
+        let mut shelf_yellow = sample_spool(me, partner, 300.0, 300.0, 1);
+        shelf_yellow.ace_slot = None;
+        shelf_yellow.last_ace_slot = Some(1);
+        shelf_yellow.material = "PETG".to_string();
+        shelf_yellow.color_hex = "#FFEC3D".to_string();
+
+        let res = match_cloud_material_to_spool(
+            1,
+            "PETG",
+            "#FFEC3D",
+            1_798_900_000,
+            &[black_slot1, shelf_yellow.clone()],
+            &[],
+        )
+        .unwrap();
+
+        assert_eq!(res.spool_id, shelf_yellow.id);
+        assert_eq!(res.confidence, SpoolMatchConfidence::ShelfMatch);
+    }
+
+    #[test]
+    fn cloud_material_disambiguates_two_same_color_spools_using_slot_history() {
+        let me = Uuid::new_v4();
+        let partner = Uuid::new_v4();
+
+        // Older black spool was in Slot 1 from T-7200s to T-1800s, now on Shelf
+        let mut old_shelf_black = sample_spool(me, partner, 200.0, 200.0, 1);
+        old_shelf_black.ace_slot = None;
+        old_shelf_black.last_ace_slot = Some(1);
+        old_shelf_black.material = "PETG".to_string();
+        old_shelf_black.color_hex = "#212721".to_string();
+
+        // Newer black spool mounted in Slot 1 at T-1800s
+        let mut current_slot1_black = sample_spool(me, partner, 500.0, 500.0, 1);
+        current_slot1_black.material = "PETG".to_string();
+        current_slot1_black.color_hex = "#212721".to_string();
+
+        let now = Utc::now();
+        let history = vec![
+            SpoolSlotHistoryEntry {
+                id: Uuid::new_v4(),
+                group_id: current_slot1_black.group_id,
+                spool_id: current_slot1_black.id,
+                ace_slot: 1,
+                mounted_at: now - chrono::Duration::seconds(1800),
+                unmounted_at: None,
+            },
+            SpoolSlotHistoryEntry {
+                id: Uuid::new_v4(),
+                group_id: old_shelf_black.group_id,
+                spool_id: old_shelf_black.id,
+                ace_slot: 1,
+                mounted_at: now - chrono::Duration::seconds(7200),
+                unmounted_at: Some(now - chrono::Duration::seconds(1800)),
+            },
+        ];
+
+        // Print happened at T-3600s -> must resolve to the old shelf black spool!
+        let print_ts = (now - chrono::Duration::seconds(3600)).timestamp();
+        let res = match_cloud_material_to_spool(
+            1,
+            "PETG",
+            "#212721",
+            print_ts,
+            &[current_slot1_black, old_shelf_black.clone()],
+            &history,
+        )
+        .unwrap();
+
+        assert_eq!(res.spool_id, old_shelf_black.id);
+        assert_eq!(res.confidence, SpoolMatchConfidence::ExactHistoryMatch);
+    }
+
+    #[test]
+    fn cloud_material_flags_ambiguous_duplicate_when_no_slot_history_exists() {
+        let me = Uuid::new_v4();
+        let partner = Uuid::new_v4();
+
+        let mut sp1 = sample_spool(me, partner, 500.0, 500.0, 1);
+        sp1.material = "PETG".to_string();
+        sp1.color_hex = "#212721".to_string();
+
+        let mut sp2 = sample_spool(me, partner, 300.0, 300.0, 1);
+        sp2.ace_slot = None;
+        sp2.material = "PETG".to_string();
+        sp2.color_hex = "#212721".to_string();
+
+        let res = match_cloud_material_to_spool(
+            1,
+            "PETG",
+            "#212721",
+            1_798_900_000,
+            &[sp1.clone(), sp2],
+            &[],
+        )
+        .unwrap();
+
+        assert_eq!(res.spool_id, sp1.id);
+        assert_eq!(res.confidence, SpoolMatchConfidence::AmbiguousDuplicate);
+        assert_eq!(res.ambiguous_count, 2);
     }
 }

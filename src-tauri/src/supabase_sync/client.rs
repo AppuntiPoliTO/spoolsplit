@@ -1,4 +1,6 @@
-use crate::core::spool_engine::{QuotaInitSpec, Spool, SpoolQuota, UserDeduction};
+use crate::core::spool_engine::{
+    QuotaInitSpec, Spool, SpoolQuota, SpoolSlotHistoryEntry, UserDeduction,
+};
 use crate::printer::anycubic_cloud::{AceSlotReading, DEFAULT_HISTORY_SINCE_TS};
 use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -998,14 +1000,35 @@ impl SupabaseClient {
         parse_json_response(resp, "fetch_encrypted_logs_paginated").await
     }
 
+    pub async fn fetch_spool_slot_history(
+        &self,
+        group_id: Uuid,
+    ) -> Result<Vec<SpoolSlotHistoryEntry>> {
+        let sess = self.ensure_valid_jwt().await?;
+        let url = format!(
+            "{}/rest/v1/spool_slot_history?group_id=eq.{}&select=id,group_id,spool_id,ace_slot,mounted_at,unmounted_at&order=mounted_at.desc&limit=500",
+            self.base_url, group_id
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .headers(self.authed_headers(&sess.access_token)?)
+            .send()
+            .await?;
+
+        parse_json_response(resp, "fetch_spool_slot_history").await
+    }
+
     pub async fn fetch_logged_cloud_project_ids(&self, group_id: Uuid) -> Result<Vec<String>> {
         #[derive(Deserialize)]
         struct CloudIdRow {
+            id: Uuid,
             cloud_project_id: Option<String>,
+            reverted_log_id: Option<Uuid>,
         }
         let sess = self.ensure_valid_jwt().await?;
         let url = format!(
-            "{}/rest/v1/encrypted_print_logs?group_id=eq.{}&cloud_project_id=not.is.null&select=cloud_project_id&order=created_at.desc&limit=2000",
+            "{}/rest/v1/encrypted_print_logs?group_id=eq.{}&select=id,cloud_project_id,reverted_log_id&order=created_at.desc&limit=2000",
             self.base_url, group_id
         );
         let resp = self
@@ -1016,8 +1039,11 @@ impl SupabaseClient {
             .await?;
         let rows: Vec<CloudIdRow> =
             parse_json_response(resp, "fetch_logged_cloud_project_ids").await?;
+        let reverted_ids: std::collections::HashSet<Uuid> =
+            rows.iter().filter_map(|r| r.reverted_log_id).collect();
         Ok(rows
             .into_iter()
+            .filter(|r| !reverted_ids.contains(&r.id))
             .filter_map(|r| r.cloud_project_id)
             .collect())
     }
@@ -1323,5 +1349,64 @@ mod tests {
         let rows: Vec<RawSpoolRow> = serde_json::from_value(json).unwrap();
         assert_eq!(rows[0].partner_reserved_remaining, None);
         assert_eq!(rows[1].partner_reserved_remaining, Some(0.0));
+    }
+
+    #[tokio::test]
+    async fn reverted_cloud_log_can_be_reattributed() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let group_id = Uuid::new_v4();
+        let reverted_orig_id = Uuid::new_v4();
+        let active_orig_id = Uuid::new_v4();
+        let undo_row_id = Uuid::new_v4();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let body = serde_json::json!([
+                    {
+                        "id": undo_row_id,
+                        "cloud_project_id": null,
+                        "reverted_log_id": reverted_orig_id
+                    },
+                    {
+                        "id": reverted_orig_id,
+                        "cloud_project_id": "cloud-wrong-spool-1",
+                        "reverted_log_id": null
+                    },
+                    {
+                        "id": active_orig_id,
+                        "cloud_project_id": "cloud-good-spool-2",
+                        "reverted_log_id": null
+                    }
+                ])
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = SupabaseClient::new(Some(format!("http://{addr}")), None).unwrap();
+        client
+            .set_session(Some(AuthSession {
+                access_token: "eyJhbGciOiJIUzI1NiJ9.valid.sig".to_string(),
+                refresh_token: "ref".to_string(),
+                expires_at: Utc::now() + ChronoDuration::hours(1),
+                user_id: Uuid::new_v4(),
+                email: "marco@example.com".to_string(),
+            }))
+            .await;
+
+        let known_ids = client.fetch_logged_cloud_project_ids(group_id).await.unwrap();
+        assert_eq!(known_ids, vec!["cloud-good-spool-2".to_string()]);
     }
 }
