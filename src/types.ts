@@ -22,6 +22,15 @@ export interface AppSettings {
   telegram_bot_token: string;
   telegram_chat_id: number | null;
   auto_check_updates: boolean;
+  auto_configure_slicer_hook: boolean;
+}
+
+export interface SlicerHookStatus {
+  slicer_config_dir: string | null;
+  total_user_profiles: number;
+  configured_profiles: number;
+  hook_command: string;
+  profile_names: string[];
 }
 
 export interface CloudMaterialUsage {
@@ -44,6 +53,7 @@ export interface CloudProjectRecord {
   created_at_ts: number;
   materials: CloudMaterialUsage[];
   active_slot: number | null;
+  preview_url?: string | null;
 }
 
 export interface UpdateInfo {
@@ -178,6 +188,7 @@ export interface PrintLogPayload {
   stop_reason: string;
   notes: string;
   undo_deductions?: UserDeduction[] | null;
+  thumbnail_data_url?: string | null;
 }
 
 export interface DecryptedLogEntry {
@@ -219,6 +230,7 @@ export interface GcodeFilamentMap {
   total_layers: number;
   slot_totals: Record<number, number>;
   layers: Record<number, Record<number, number>>;
+  thumbnail_data_url?: string | null;
   created_at: string;
 }
 
@@ -280,5 +292,6 @@ export interface BootstrapSnapshot {
   last_sync_at: string | null;
   pending_exit_after_print: boolean;
   hook_command: string;
+  slicer_hook_status: SlicerHookStatus;
   available_update: UpdateInfo | null;
 }

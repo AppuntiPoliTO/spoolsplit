@@ -72,6 +72,28 @@ pub struct CloudProjectRecord {
     pub materials: Vec<CloudMaterialUsage>,
     #[serde(default)]
     pub active_slot: Option<u8>,
+    #[serde(default)]
+    pub preview_url: Option<String>,
+}
+
+/// Downloads an Anycubic Cloud plate render image URL (e.g. presigned S3 PNG) and compresses
+/// it into a permanent 128x128 JPEG data URL so it can be stored E2EE inside `PrintLogPayload`.
+pub async fn fetch_thumbnail_data_url(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return None;
+    }
+    let client = Client::builder()
+        .timeout(Duration::from_millis(2500))
+        .connect_timeout(Duration::from_millis(1500))
+        .build()
+        .ok()?;
+    let resp = client.get(trimmed).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?;
+    crate::core::gcode_parser::encode_thumbnail_bytes(&bytes)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1189,6 +1211,9 @@ pub fn parse_projects_list(val: &Value) -> Vec<CloudProjectRecord> {
                             .map(|m| m.slot.saturating_sub(1))
                     });
 
+            let preview_url = extract_string(item, &["img", "thumbnail", "pic", "cover"])
+                .filter(|u| u.starts_with("https://") || u.starts_with("http://"));
+
             Some(CloudProjectRecord {
                 project_id,
                 filename,
@@ -1201,6 +1226,7 @@ pub fn parse_projects_list(val: &Value) -> Vec<CloudProjectRecord> {
                 created_at_ts,
                 materials,
                 active_slot,
+                preview_url,
             })
         })
         .collect()
@@ -1241,6 +1267,10 @@ fn enrich_project_detail(proj: &mut CloudProjectRecord, val: &Value) {
     }
     if let Some(slot) = extract_u32(data, &["active_slot", "ams_slot", "extruder", "slot_index"]) {
         proj.active_slot = Some((slot as u8).min(3));
+    }
+    if proj.preview_url.is_none() {
+        proj.preview_url = extract_string(data, &["img", "thumbnail", "pic", "cover"])
+            .filter(|u| u.starts_with("https://") || u.starts_with("http://"));
     }
 }
 
@@ -1603,6 +1633,28 @@ mod tests {
         assert_eq!(
             sanitize_anycubic_token("eyJhbGciOi\nJSUzI1NiJ9"),
             "eyJhbGciOiJSUzI1NiJ9"
+        );
+    }
+
+    #[test]
+    fn parses_project_preview_url_from_img_field() {
+        let raw = serde_json::json!({
+            "code": 1,
+            "data": [
+                {
+                    "id": 99123,
+                    "gcode_name": "preview_test.gcode",
+                    "print_status": 2,
+                    "progress": 100,
+                    "img": "https://example.com/plate_1.png?Signature=abc"
+                }
+            ]
+        });
+        let items = parse_projects_list(&raw);
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0].preview_url.as_deref(),
+            Some("https://example.com/plate_1.png?Signature=abc")
         );
     }
 

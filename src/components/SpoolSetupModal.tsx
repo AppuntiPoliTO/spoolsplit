@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { AlertTriangle, Plus, Repeat, Scale, SlidersHorizontal, Wrench, X } from "lucide-react";
-import type { BootstrapSnapshot, GroupMemberRecord, Spool } from "../types";
+import type { BootstrapSnapshot, DecryptedLogEntry, GroupMemberRecord, Spool } from "../types";
 import { api } from "../lib/tauri";
 import { formatUserError } from "../lib/errors";
 import {
@@ -23,6 +23,7 @@ interface SpoolSetupModalProps {
   members: GroupMemberRecord[];
   myUserId: string;
   defaultLowThreshold: number;
+  logs?: DecryptedLogEntry[];
   onUpdated: (snap: BootstrapSnapshot) => void;
   onClose: () => void;
 }
@@ -35,6 +36,7 @@ export function SpoolSetupModal({
   members,
   myUserId,
   defaultLowThreshold,
+  logs = [],
   onUpdated,
   onClose,
 }: SpoolSetupModalProps) {
@@ -59,6 +61,7 @@ export function SpoolSetupModal({
   const [tareGrams, setTareGrams] = useState<string>("200");
   const [splitMode, setSplitMode] = useState<QuotaSplitMode>("split_50_50");
   const [customMyGrams, setCustomMyGrams] = useState<string>("500");
+  const [replayLoggedPrints, setReplayLoggedPrints] = useState<boolean>(false);
   const [calibrateNotes, setCalibrateNotes] = useState<string>("");
 
   // Intuitive Manual Adjust fields (Scala vs Aggiungi)
@@ -91,6 +94,45 @@ export function SpoolSetupModal({
   }, [open, busy, onClose]);
 
   const spoolId = spool?.id ?? null;
+
+  const { loggedByUser, loggedTotal } = useMemo(() => {
+    if (!spoolId || logs.length === 0) {
+      return { loggedByUser: {} as Record<string, number>, loggedTotal: 0 };
+    }
+    const revertedIds = new Set<string>();
+    for (const l of logs) {
+      if (l.reverted_log_id) revertedIds.add(l.reverted_log_id);
+    }
+    const sums: Record<string, number> = {};
+    let total = 0;
+    for (const l of logs) {
+      if (l.spool_id !== spoolId) continue;
+      if (l.reverted_log_id || revertedIds.has(l.id)) continue;
+      if (l.status !== "completed" && l.status !== "cancelled") continue;
+      const deds = l.payload?.undo_deductions;
+      if (deds && deds.length > 0) {
+        for (const d of deds) {
+          sums[d.user_id] = round2((sums[d.user_id] ?? 0) + d.grams);
+          total = round2(total + d.grams);
+        }
+      } else if (Math.abs(l.grams_deducted) > 0.001 && l.payload) {
+        const g = l.grams_deducted;
+        const pid = members.find((m) => m.user_id !== l.user_id)?.user_id;
+        if (l.payload.assignment === "split5050" && pid) {
+          const half = round2(g / 2);
+          const rest = round2(g - half);
+          sums[l.user_id] = round2((sums[l.user_id] ?? 0) + half);
+          sums[pid] = round2((sums[pid] ?? 0) + rest);
+        } else if (l.payload.assignment === "partner_user" && pid) {
+          sums[pid] = round2((sums[pid] ?? 0) + g);
+        } else {
+          sums[l.user_id] = round2((sums[l.user_id] ?? 0) + g);
+        }
+        total = round2(total + g);
+      }
+    }
+    return { loggedByUser: sums, loggedTotal: total };
+  }, [spoolId, logs, members]);
 
   useEffect(() => {
     if (!open) {
@@ -128,11 +170,24 @@ export function SpoolSetupModal({
       setNominalGrams(String(nom));
       const totalRem = spool.quotas.reduce((acc, q) => acc + q.remaining_grams, 0);
       const myRem = spool.quotas.find((q) => q.user_id === myUserId)?.remaining_grams ?? totalRem / 2;
-      setLevelMode(spool.needs_setup ? "partial_pct" : "exact_grams");
+      const partnerRem = partner
+        ? spool.quotas.find((q) => q.user_id === partner.user_id)?.remaining_grams ?? 0
+        : 0;
+      const hasLogged = loggedTotal > 0.01;
+      setReplayLoggedPrints(hasLogged);
+      setLevelMode(hasLogged ? "new_100" : spool.needs_setup ? "partial_pct" : "exact_grams");
       setPartialPct(Math.max(0, Math.min(100, Math.round((totalRem / nom) * 100))));
-      setExactGrams(String(round2(Math.max(0, totalRem))));
+      setExactGrams(String(round2(Math.max(0, hasLogged ? nom : totalRem))));
       setGrossGrams(String(round2(Math.max(0, totalRem) + 200)));
-      setSplitMode("split_50_50");
+      if (partner && partnerRem <= 0.05 && myRem > 0.05) {
+        setSplitMode("all_mine");
+      } else if (partner && myRem <= 0.05 && partnerRem > 0.05) {
+        setSplitMode("all_partner");
+      } else if (!partner || Math.abs(myRem - partnerRem) <= 1.0) {
+        setSplitMode("split_50_50");
+      } else {
+        setSplitMode("custom");
+      }
       setCustomMyGrams(String(round2(Math.max(0, myRem))));
       setCalibrateNotes("");
       setAdjustDirection("deduct");
@@ -293,6 +348,7 @@ export function SpoolSetupModal({
           splitMode: mapSplitModeToBackend(splitMode),
           customMyRemaining: splitMode === "custom" ? previewMine : null,
           notes: calibrateNotes.trim() || null,
+          replayLoggedPrints,
         }),
         20000,
         "Timeout salvataggio calibrazione (20s): controlla la connessione e riprova.",
@@ -826,6 +882,60 @@ export function SpoolSetupModal({
                 {spool.material}
               </span>
             </div>
+
+            {loggedTotal > 0.01 && (
+              <div className="rounded-xl apple-well p-2.5 space-y-2">
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setReplayLoggedPrints(true)}
+                    className="tactile-btn py-1.5 px-2 rounded-lg text-[11px] font-medium cursor-pointer"
+                    style={{
+                      backgroundColor: replayLoggedPrints ? "var(--accent)" : "var(--surface-card)",
+                      color: replayLoggedPrints ? "var(--accent-fg)" : "var(--ink-2)",
+                    }}
+                  >
+                    Peso iniziale (mantieni stampe)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setReplayLoggedPrints(false)}
+                    className="tactile-btn py-1.5 px-2 rounded-lg text-[11px] font-medium cursor-pointer"
+                    style={{
+                      backgroundColor: !replayLoggedPrints ? "var(--accent)" : "var(--surface-card)",
+                      color: !replayLoggedPrints ? "var(--accent-fg)" : "var(--ink-2)",
+                    }}
+                  >
+                    Pesata attuale (bilancia ora)
+                  </button>
+                </div>
+
+                {replayLoggedPrints && (
+                  <div
+                    className="rounded-lg px-2.5 py-2 space-y-1 text-[11px] tabular-nums"
+                    style={{ backgroundColor: "var(--ok-soft)", color: "var(--ink-1)" }}
+                  >
+                    <div className="flex items-center justify-between">
+                      <span style={{ color: "var(--ink-2)" }}>Stampe già loggate in Cronologia</span>
+                      <span className="font-mono font-semibold" style={{ color: "var(--warn)" }}>
+                        −{loggedTotal.toFixed(1)}g
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between font-mono">
+                      <span>
+                        Tu: {round2(previewMine - (loggedByUser[myUserId] ?? 0)).toFixed(1)}g
+                      </span>
+                      {partner && (
+                        <span>
+                          {partnerName}:{" "}
+                          {round2(previewPartner - (loggedByUser[partner.user_id] ?? 0)).toFixed(1)}g
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
 
             {renderWeightCalculator()}
 

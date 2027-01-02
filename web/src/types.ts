@@ -107,4 +107,5 @@ export interface PrintLogPayload {
   stop_reason: string;
   notes: string;
   undo_deductions?: UndoDeductionEntry[] | null;
+  thumbnail_data_url?: string | null;
 }

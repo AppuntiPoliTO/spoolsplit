@@ -76,6 +76,8 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
   const [otherConfirmPassphrase, setOtherConfirmPassphrase] = useState("");
   const [showOtherPass, setShowOtherPass] = useState(false);
   const [autostartBusy, setAutostartBusy] = useState(false);
+  const [hookBusy, setHookBusy] = useState(false);
+  const [hookMsg, setHookMsg] = useState<string | null>(null);
 
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(snapshot.available_update);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -826,12 +828,91 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
       </form>
 
       {/* Post-processing Hook */}
-      <section className="rounded-2xl apple-surface p-4 space-y-2">
-        <div className="flex items-center justify-between gap-2">
+      <section className="rounded-2xl apple-surface p-4 space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="font-semibold text-[15px] tracking-tight flex items-center gap-2">
             <Terminal className="w-4 h-4" style={{ color: "var(--accent)" }} />
             Post-processing script Anycubic Slicer Next
           </span>
+          {(() => {
+            const st = snapshot.slicer_hook_status;
+            const allDone =
+              st.total_user_profiles > 0 && st.configured_profiles === st.total_user_profiles;
+            return (
+              <span
+                className="px-2.5 py-0.5 rounded-full text-[11px] font-medium tabular-nums"
+                style={{
+                  backgroundColor: allDone ? "var(--ok-soft)" : "var(--warn-soft)",
+                  color: allDone ? "var(--ok)" : "var(--warn)",
+                }}
+              >
+                {st.total_user_profiles === 0
+                  ? "Nessun profilo utente trovato"
+                  : allDone
+                    ? `Attivo su ${st.configured_profiles}/${st.total_user_profiles} profili`
+                    : `${st.configured_profiles}/${st.total_user_profiles} profili configurati`}
+              </span>
+            );
+          })()}
+        </div>
+
+        <p className="text-xs" style={{ color: "var(--ink-2)" }}>
+          SpoolSplit inserisce automaticamente lo script nei tuoi profili personalizzati di{" "}
+          <em>Anycubic Slicer Next</em> (salvati in AppData) così ogni stampa viene rilevata senza fare nulla a mano.
+        </p>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={hookBusy}
+            onClick={async () => {
+              setHookBusy(true);
+              setHookMsg(null);
+              try {
+                const updated = await api.installSlicerHook();
+                onUpdated(updated);
+                const st = updated.slicer_hook_status;
+                setHookMsg(
+                  st.total_user_profiles === 0
+                    ? "Nessun profilo custom in AnycubicSlicerNext: salva almeno un profilo di processo nello slicer e riprova."
+                    : `Script configurato su ${st.configured_profiles}/${st.total_user_profiles} profili (${st.profile_names.join(", ")}).`,
+                );
+              } catch (err) {
+                setHookMsg(formatUserError(err));
+              } finally {
+                setHookBusy(false);
+              }
+            }}
+            className="tactile-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold cursor-pointer disabled:opacity-50"
+            style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
+          >
+            <Check className="w-3.5 h-3.5" />
+            {hookBusy ? "Configurazione..." : "Configura in automatico"}
+          </button>
+
+          {snapshot.slicer_hook_status.configured_profiles > 0 && (
+            <button
+              type="button"
+              disabled={hookBusy}
+              onClick={async () => {
+                setHookBusy(true);
+                setHookMsg(null);
+                try {
+                  const updated = await api.removeSlicerHook();
+                  onUpdated(updated);
+                  setHookMsg("Script post-processing rimosso dai profili slicer.");
+                } catch (err) {
+                  setHookMsg(formatUserError(err));
+                } finally {
+                  setHookBusy(false);
+                }
+              }}
+              className="tactile-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl apple-well text-xs font-medium cursor-pointer disabled:opacity-50"
+            >
+              Rimuovi dai profili
+            </button>
+          )}
+
           <button
             type="button"
             onClick={async () => {
@@ -839,16 +920,22 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
               setCopiedHook(true);
               setTimeout(() => setCopiedHook(false), 1800);
             }}
-            className="tactile-btn inline-flex items-center gap-1 px-2.5 py-1 rounded-lg font-semibold cursor-pointer"
-            style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
+            className="tactile-btn ml-auto inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl apple-well text-xs font-medium cursor-pointer"
           >
             {copiedHook ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
             {copiedHook ? "Copiato" : "Copia comando"}
           </button>
         </div>
-        <p style={{ color: "var(--ink-2)" }}>
-          Incolla in Anycubic Slicer Next → <em>Process → Others → Post-processing Scripts</em>.
-        </p>
+
+        {hookMsg && (
+          <p
+            className="rounded-xl px-3 py-2 text-[11px]"
+            style={{ backgroundColor: "var(--surface-well)", color: "var(--ink-1)" }}
+          >
+            {hookMsg}
+          </p>
+        )}
+
         <code className="block w-full rounded-xl apple-well px-3 py-2 font-mono text-[11px] break-all">
           {snapshot.hook_command}
         </code>
@@ -936,6 +1023,16 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
             </button>
           </div>
         </div>
+
+        <label className="flex items-center justify-between gap-2 py-1 cursor-pointer">
+          <span>Configura automaticamente lo script post-processing di Anycubic Slicer all&apos;avvio</span>
+          <input
+            type="checkbox"
+            checked={form.auto_configure_slicer_hook}
+            onChange={(e) => setForm({ ...form, auto_configure_slicer_hook: e.target.checked })}
+            style={{ accentColor: "var(--accent)" }}
+          />
+        </label>
 
         <label className="flex items-center justify-between gap-2 py-1 cursor-pointer">
           <span>Chiudi automaticamente con Anycubic Slicer (Tray se stampa attiva)</span>

@@ -721,6 +721,7 @@ export function DashboardView({ snapshot, viewMode, onUpdated }: DashboardViewPr
         members={snapshot.group_members}
         myUserId={myUserId}
         defaultLowThreshold={snapshot.settings.default_low_threshold_grams}
+        logs={snapshot.logs}
         onUpdated={onUpdated}
         onClose={() => setModalOpen(false)}
       />

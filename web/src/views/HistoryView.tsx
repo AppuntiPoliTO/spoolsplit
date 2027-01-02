@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { Download, KeyRound, Lock, RotateCcw, Search, ShieldCheck, Unlock } from "lucide-react";
+import { Download, KeyRound, Lock, RotateCcw, Search, ShieldCheck, Unlock, X } from "lucide-react";
 import type {
   EncryptedPrintLogRow,
   GroupMember,
@@ -66,6 +66,7 @@ export function HistoryView({
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [undoingId, setUndoingId] = useState<string | null>(null);
+  const [previewModal, setPreviewModal] = useState<{ src: string; title: string } | null>(null);
   const [actionErr, setActionErr] = useState<string | null>(null);
 
   useEffect(() => {
@@ -426,93 +427,172 @@ export function HistoryView({
             const b = badge(row.status);
             const spoolName =
               spools.find((s) => s.id === row.spool_id)?.name ?? "Bobina";
-            const userName =
-              members.find((m) => m.user_id === row.user_id)?.display_name ?? "Membro";
             const dec = decryptedMap[row.id];
+            const memberName = (uid: string) =>
+              members.find((m) => m.user_id === uid)?.display_name ?? "Membro";
+            const partnerUid = members.find((m) => m.user_id !== row.user_id)?.user_id;
+            const userName = (() => {
+              const deds = dec?.payload?.undo_deductions;
+              if (deds && deds.length > 1) {
+                return deds
+                  .map((d) => `${memberName(d.user_id)} (${Number(d.grams).toFixed(1)}g)`)
+                  .join(" · ");
+              }
+              if (deds && deds.length === 1) {
+                return memberName(deds[0].user_id);
+              }
+              if (dec?.payload?.assignment === "partner_user" && partnerUid) {
+                return memberName(partnerUid);
+              }
+              if (dec?.payload?.assignment === "split5050" && partnerUid) {
+                return `50/50 (${memberName(row.user_id)} · ${memberName(partnerUid)})`;
+              }
+              return memberName(row.user_id);
+            })();
             const saved = dec?.payload?.saved_grams ?? 0;
             const isRevertedTarget = revertedTargetIds.has(row.id);
+            const thumbSrc = dec?.payload?.thumbnail_data_url ?? null;
             const canUndo =
               Boolean(groupKey) &&
               row.status !== "reverted" &&
               !row.reverted_log_id &&
               !isRevertedTarget &&
-              Math.abs(Number(row.grams_deducted)) > 0.01;
+              (Math.abs(Number(row.grams_deducted)) > 0.01 ||
+                row.status === "completed" ||
+                row.status === "cancelled");
 
             return (
-              <div key={row.id} className="apple-surface rounded-2xl p-3.5 space-y-1.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-medium text-[var(--ink-1)] truncate">
-                    {dec?.payload ? dec.payload.filename : "Dettagli cifrati (E2EE)"}
-                  </span>
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    {isRevertedTarget && (
-                      <span className="px-2 py-0.5 text-[10px] rounded-full bg-[var(--surface-well)] text-[var(--ink-3)]">
-                        Annullata
+              <div key={row.id} className="apple-surface rounded-2xl p-3.5 flex items-start gap-3">
+                {thumbSrc && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setPreviewModal({
+                        src: thumbSrc,
+                        title: dec?.payload?.filename ?? "Anteprima 3D",
+                      })
+                    }
+                    className="shrink-0 w-12 h-12 rounded-xl overflow-hidden border border-[var(--hairline-strong)] bg-[var(--surface-well)] cursor-zoom-in"
+                    title="Ingrandisci anteprima 3D"
+                  >
+                    <img
+                      src={thumbSrc}
+                      alt={`Anteprima 3D ${dec?.payload?.filename ?? "stampa"}`}
+                      className="w-full h-full object-cover"
+                    />
+                  </button>
+                )}
+                <div className="min-w-0 flex-1 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-medium text-[var(--ink-1)] truncate">
+                      {dec?.payload ? dec.payload.filename : "Dettagli cifrati (E2EE)"}
+                    </span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {isRevertedTarget && (
+                        <span className="px-2 py-0.5 text-[10px] rounded-full bg-[var(--surface-well)] text-[var(--ink-3)]">
+                          Annullata
+                        </span>
+                      )}
+                      <span className={`px-2 py-0.5 text-[11px] font-medium rounded-full ${b.cls}`}>
+                        {b.label}
                       </span>
-                    )}
-                    <span className={`px-2 py-0.5 text-[11px] font-medium rounded-full ${b.cls}`}>
-                      {b.label}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--ink-2)]">
+                    <span>
+                      {spoolName} · <strong className="text-[var(--ink-1)]">{userName}</strong>
+                      {dec?.payload?.stopped_at_layer != null &&
+                        dec.payload.total_layers > 0 &&
+                        ` · Stop L${dec.payload.stopped_at_layer}/${dec.payload.total_layers}`}
+                    </span>
+                    <span className="tabular-nums">
+                      {Number(row.grams_deducted) < 0 ? "Ripristinati" : "Scalati"}{" "}
+                      <strong className="text-[var(--ink-1)]">
+                        {Math.abs(Number(row.grams_deducted)).toFixed(1)}g
+                      </strong>
+                      {row.status === "cancelled" && saved > 0.05 && (
+                        <span className="ml-1.5 text-[var(--ok)] font-medium">
+                          (risparmiati {saved.toFixed(1)}g)
+                        </span>
+                      )}
                     </span>
                   </div>
-                </div>
 
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--ink-2)]">
-                  <span>
-                    {spoolName} · <strong className="text-[var(--ink-1)]">{userName}</strong>
-                    {dec?.payload?.stopped_at_layer != null &&
-                      dec.payload.total_layers > 0 &&
-                      ` · Stop L${dec.payload.stopped_at_layer}/${dec.payload.total_layers}`}
-                  </span>
-                  <span className="tabular-nums">
-                    {Number(row.grams_deducted) < 0 ? "Ripristinati" : "Scalati"}{" "}
-                    <strong className="text-[var(--ink-1)]">
-                      {Math.abs(Number(row.grams_deducted)).toFixed(1)}g
-                    </strong>
-                    {row.status === "cancelled" && saved > 0.05 && (
-                      <span className="ml-1.5 text-[var(--ok)] font-medium">
-                        (risparmiati {saved.toFixed(1)}g)
-                      </span>
-                    )}
-                  </span>
-                </div>
-
-                {dec?.error && (
-                  <div className="flex items-center justify-between gap-2 pt-1 text-[11px] text-[var(--warn)]">
-                    <span>{dec.error}</span>
-                    <button
-                      type="button"
-                      onClick={onLockKey}
-                      className="underline font-medium cursor-pointer"
-                    >
-                      Reinserisci passphrase
-                    </button>
-                  </div>
-                )}
-
-                <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--ink-3)] pt-0.5">
-                  <span>{new Date(row.created_at).toLocaleString("it-IT")}</span>
-                  <div className="flex items-center gap-2">
-                    {dec?.payload?.notes && (
-                      <span className="text-[var(--ink-2)] truncate max-w-[200px]">
-                        {dec.payload.notes}
-                      </span>
-                    )}
-                    {canUndo && (
+                  {dec?.error && (
+                    <div className="flex items-center justify-between gap-2 pt-1 text-[11px] text-[var(--warn)]">
+                      <span>{dec.error}</span>
                       <button
                         type="button"
-                        disabled={undoingId === row.id}
-                        onClick={() => handleUndo(row)}
-                        className="tactile-btn inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-[var(--surface-well)] hover:border-[var(--hairline-strong)] border border-[var(--hairline)] text-[var(--ink-1)] cursor-pointer disabled:opacity-50"
+                        onClick={onLockKey}
+                        className="underline font-medium cursor-pointer"
                       >
-                        <RotateCcw className="w-3 h-3 text-[var(--accent)]" />
-                        {undoingId === row.id ? "..." : "Annulla"}
+                        Reinserisci passphrase
                       </button>
-                    )}
+                    </div>
+                  )}
+
+                  <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--ink-3)] pt-0.5">
+                    <span>{new Date(row.created_at).toLocaleString("it-IT")}</span>
+                    <div className="flex items-center gap-2">
+                      {dec?.payload?.notes && (
+                        <span className="text-[var(--ink-2)] truncate max-w-[200px]">
+                          {dec.payload.notes}
+                        </span>
+                      )}
+                      {canUndo && (
+                        <button
+                          type="button"
+                          disabled={undoingId === row.id}
+                          onClick={() => handleUndo(row)}
+                          className="tactile-btn inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-[var(--surface-well)] hover:border-[var(--hairline-strong)] border border-[var(--hairline)] text-[var(--ink-1)] cursor-pointer disabled:opacity-50"
+                        >
+                          <RotateCcw className="w-3 h-3 text-[var(--accent)]" />
+                          {undoingId === row.id ? "..." : "Annulla"}
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </div>
               </div>
             );
           })}
+        </div>
+      )}
+
+      {previewModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Anteprima 3D ${previewModal.title}`}
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setPreviewModal(null)}
+        >
+          <div
+            className="max-w-md w-full rounded-2xl apple-surface p-4 space-y-3"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-mono text-xs font-semibold truncate text-[var(--ink-1)]">
+                {previewModal.title}
+              </span>
+              <button
+                type="button"
+                onClick={() => setPreviewModal(null)}
+                className="tactile-btn p-1.5 rounded-lg text-[var(--ink-2)] cursor-pointer"
+                aria-label="Chiudi anteprima"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="rounded-xl overflow-hidden bg-[var(--surface-well)] flex items-center justify-center">
+              <img
+                src={previewModal.src}
+                alt={previewModal.title}
+                className="max-h-[60vh] w-auto object-contain"
+              />
+            </div>
+          </div>
         </div>
       )}
     </div>

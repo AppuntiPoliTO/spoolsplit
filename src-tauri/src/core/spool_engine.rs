@@ -226,6 +226,68 @@ pub struct PrintLogPayload {
     pub notes: String,
     #[serde(default)]
     pub undo_deductions: Option<Vec<UserDeduction>>,
+    #[serde(default)]
+    pub thumbnail_data_url: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LoggedPrintDeductionInput {
+    pub id: Uuid,
+    pub spool_id: Uuid,
+    pub user_id: Uuid,
+    pub status: String,
+    pub grams_deducted: f64,
+    pub reverted_log_id: Option<Uuid>,
+    pub payload: Option<PrintLogPayload>,
+}
+
+/// Sums active (non-reverted) `completed` and `cancelled` print deductions per user
+/// for a given spool so calibrating initial spool weight preserves already-logged prints.
+pub fn compute_logged_print_deductions_for_spool(
+    spool_id: Uuid,
+    logs: &[LoggedPrintDeductionInput],
+    member_ids: &[Uuid],
+) -> BTreeMap<Uuid, f64> {
+    let reverted_ids: HashSet<Uuid> = logs.iter().filter_map(|l| l.reverted_log_id).collect();
+    let mut totals: BTreeMap<Uuid, f64> = BTreeMap::new();
+
+    for l in logs {
+        if l.spool_id != spool_id {
+            continue;
+        }
+        if l.reverted_log_id.is_some() || reverted_ids.contains(&l.id) {
+            continue;
+        }
+        if l.status != "completed" && l.status != "cancelled" {
+            continue;
+        }
+        if let Some(payload) = &l.payload {
+            if let Some(deds) = &payload.undo_deductions {
+                if !deds.is_empty() {
+                    for d in deds {
+                        *totals.entry(d.user_id).or_insert(0.0) += d.grams;
+                    }
+                    continue;
+                }
+            }
+            if l.grams_deducted.abs() > 0.001 {
+                let partner_uid = member_ids.iter().copied().find(|&uid| uid != l.user_id);
+                for d in split_user_deductions(
+                    l.grams_deducted,
+                    payload.assignment,
+                    l.user_id,
+                    partner_uid,
+                ) {
+                    *totals.entry(d.user_id).or_insert(0.0) += d.grams;
+                }
+            }
+        }
+    }
+
+    for v in totals.values_mut() {
+        *v = round2(*v);
+    }
+    totals
 }
 
 /// Builds default 500/500 (or 50/50) split quotas for a new physical spool.
@@ -964,6 +1026,7 @@ mod tests {
             layers,
             slot_diameters: BTreeMap::new(),
             slot_densities: BTreeMap::new(),
+            thumbnail_data_url: None,
             created_at: Utc::now(),
         };
 
@@ -997,6 +1060,7 @@ mod tests {
             layers,
             slot_diameters: BTreeMap::new(),
             slot_densities: BTreeMap::new(),
+            thumbnail_data_url: None,
             created_at: Utc::now(),
         };
 
@@ -1354,5 +1418,97 @@ mod tests {
         assert_eq!(res.spool_id, sp1.id);
         assert_eq!(res.confidence, SpoolMatchConfidence::AmbiguousDuplicate);
         assert_eq!(res.ambiguous_count, 2);
+    }
+
+    #[test]
+    fn calibration_replay_preserves_logged_prints_and_ignores_reverted_logs() {
+        let me = Uuid::new_v4();
+        let partner = Uuid::new_v4();
+        let spool_id = Uuid::new_v4();
+        let other_spool_id = Uuid::new_v4();
+
+        let mk_payload = |filename: &str, assignment: PrintAssignment, deds: Option<Vec<UserDeduction>>| PrintLogPayload {
+            filename: filename.to_string(),
+            total_layers: 10,
+            stopped_at_layer: None,
+            slot_breakdown_grams: BTreeMap::new(),
+            expected_grams: 10.0,
+            actual_grams: 10.0,
+            saved_grams: 0.0,
+            assignment,
+            stop_reason: "Completata".to_string(),
+            notes: String::new(),
+            undo_deductions: deds,
+            thumbnail_data_url: None,
+        };
+
+        let reverted_log_id = Uuid::new_v4();
+        let logs = vec![
+            // Active print by me: -12.5g
+            LoggedPrintDeductionInput {
+                id: Uuid::new_v4(),
+                spool_id,
+                user_id: me,
+                status: "completed".to_string(),
+                grams_deducted: 12.5,
+                reverted_log_id: None,
+                payload: Some(mk_payload(
+                    "mine.gcode",
+                    PrintAssignment::SelfUser,
+                    Some(vec![UserDeduction { user_id: me, grams: 12.5 }]),
+                )),
+            },
+            // Print imported by me, charged to partner: -30.0g to partner
+            LoggedPrintDeductionInput {
+                id: Uuid::new_v4(),
+                spool_id,
+                user_id: me,
+                status: "cancelled".to_string(),
+                grams_deducted: 30.0,
+                reverted_log_id: None,
+                payload: Some(mk_payload(
+                    "partner.gcode",
+                    PrintAssignment::PartnerUser,
+                    Some(vec![UserDeduction { user_id: partner, grams: 30.0 }]),
+                )),
+            },
+            // Reverted print (must be ignored!)
+            LoggedPrintDeductionInput {
+                id: reverted_log_id,
+                spool_id,
+                user_id: me,
+                status: "completed".to_string(),
+                grams_deducted: 99.0,
+                reverted_log_id: None,
+                payload: Some(mk_payload(
+                    "undone.gcode",
+                    PrintAssignment::SelfUser,
+                    Some(vec![UserDeduction { user_id: me, grams: 99.0 }]),
+                )),
+            },
+            LoggedPrintDeductionInput {
+                id: Uuid::new_v4(),
+                spool_id,
+                user_id: me,
+                status: "manual_adjustment".to_string(),
+                grams_deducted: -99.0,
+                reverted_log_id: Some(reverted_log_id),
+                payload: Some(mk_payload("undo", PrintAssignment::SelfUser, None)),
+            },
+            // Different spool (must be ignored!)
+            LoggedPrintDeductionInput {
+                id: Uuid::new_v4(),
+                spool_id: other_spool_id,
+                user_id: me,
+                status: "completed".to_string(),
+                grams_deducted: 50.0,
+                reverted_log_id: None,
+                payload: Some(mk_payload("other.gcode", PrintAssignment::SelfUser, None)),
+            },
+        ];
+
+        let summed = compute_logged_print_deductions_for_spool(spool_id, &logs, &[me, partner]);
+        assert_eq!(summed.get(&me).copied(), Some(12.5));
+        assert_eq!(summed.get(&partner).copied(), Some(30.0));
     }
 }

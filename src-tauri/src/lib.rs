@@ -94,6 +94,11 @@ pub fn run() {
                 state.spawn_background_loops(handle.clone());
                 state.restart_printer_monitor(handle.clone()).await;
 
+                // Auto-install or align spoolsplit-hook.exe in AnycubicSlicerNext user profiles if enabled
+                if state.settings.read().await.auto_configure_slicer_hook {
+                    let _ = crate::lifecycle::slicer_config::install_default_slicer_hook();
+                }
+
                 // Drain any G-code maps queued by spoolsplit-hook while SpoolSplit was closed
                 for map in drain_incoming_maps() {
                     state.ingest_gcode_map(&handle, map).await;
@@ -159,6 +164,8 @@ pub fn run() {
             commands::set_autostart_enabled,
             commands::detect_slicer_path,
             commands::launch_slicer_now,
+            commands::install_slicer_hook,
+            commands::remove_slicer_hook,
             commands::fetch_cloud_history,
             commands::import_cloud_project,
             commands::dismiss_cloud_project,

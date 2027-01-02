@@ -92,6 +92,7 @@ export const api = {
     splitMode: SplitAllocationMode;
     customMyRemaining: number | null;
     notes: string | null;
+    replayLoggedPrints?: boolean | null;
   }) => invoke<BootstrapSnapshot>("calibrate_spool", args),
 
   settleFriendBalance: (spoolId?: string | null) =>
@@ -149,6 +150,8 @@ export const api = {
     invoke<BootstrapSnapshot>("set_autostart_enabled", { enabled }),
   detectSlicerPath: () => invoke<string | null>("detect_slicer_path"),
   launchSlicerNow: () => invoke<void>("launch_slicer_now"),
+  installSlicerHook: () => invoke<BootstrapSnapshot>("install_slicer_hook"),
+  removeSlicerHook: () => invoke<BootstrapSnapshot>("remove_slicer_hook"),
   fetchCloudHistory: () => invoke<BootstrapSnapshot>("fetch_cloud_history"),
   importCloudProject: (args: {
     projectId: string;

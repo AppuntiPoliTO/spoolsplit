@@ -45,8 +45,18 @@ export function LogsView({ snapshot, onUpdated, onRequestUnlock }: LogsViewProps
   const [refreshingCloud, setRefreshingCloud] = useState(false);
   const [spoolOverrides, setSpoolOverrides] = useState<Record<string, string>>({});
   const [slotOverrides, setSlotOverrides] = useState<Record<string, Record<number, string>>>({});
+  const [previewModal, setPreviewModal] = useState<{ src: string; title: string } | null>(null);
   const [undoingId, setUndoingId] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!previewModal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setPreviewModal(null);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [previewModal]);
 
   useEffect(() => {
     setExtraLogs([]);
@@ -67,19 +77,57 @@ export function LogsView({ snapshot, onUpdated, onRequestUnlock }: LogsViewProps
     return set;
   }, [allLogs]);
 
+  const memberName = (uid: string, fallback = "Membro") =>
+    snapshot.group_members.find((m) => m.user_id === uid)?.display_name ?? fallback;
+
+  const chargedUserIdsForLog = (entry: DecryptedLogEntry): string[] => {
+    const deds = entry.payload?.undo_deductions;
+    if (deds && deds.length > 0) {
+      return deds.map((d) => d.user_id);
+    }
+    const partnerUid = snapshot.group_members.find((m) => m.user_id !== entry.user_id)?.user_id;
+    if (entry.payload?.assignment === "partner_user" && partnerUid) {
+      return [partnerUid];
+    }
+    if (entry.payload?.assignment === "split5050" && partnerUid) {
+      return [entry.user_id, partnerUid];
+    }
+    return [entry.user_id];
+  };
+
+  const chargedLabelForLog = (entry: DecryptedLogEntry): string => {
+    const deds = entry.payload?.undo_deductions;
+    if (deds && deds.length > 1) {
+      return deds
+        .map((d) => `${memberName(d.user_id)} (${d.grams.toFixed(1)}g)`)
+        .join(" · ");
+    }
+    if (deds && deds.length === 1) {
+      return memberName(deds[0].user_id, entry.user_display_name);
+    }
+    const partnerUid = snapshot.group_members.find((m) => m.user_id !== entry.user_id)?.user_id;
+    if (entry.payload?.assignment === "partner_user" && partnerUid) {
+      return memberName(partnerUid, partnerName);
+    }
+    if (entry.payload?.assignment === "split5050" && partnerUid) {
+      return `50/50 (${memberName(entry.user_id)} · ${memberName(partnerUid, partnerName)})`;
+    }
+    return entry.user_display_name;
+  };
+
   const filtered = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return allLogs.filter((l) => {
       if (spoolFilter !== "all" && l.spool_id !== spoolFilter) return false;
-      if (userFilter !== "all" && l.user_id !== userFilter) return false;
+      if (userFilter !== "all" && !chargedUserIdsForLog(l).includes(userFilter)) return false;
       if (statusFilter !== "all" && l.status !== statusFilter) return false;
       if (q) {
-        const hay = `${l.payload?.filename ?? ""} ${l.payload?.notes ?? ""} ${l.payload?.stop_reason ?? ""} ${l.spool_name} ${l.user_display_name}`.toLowerCase();
+        const hay = `${l.payload?.filename ?? ""} ${l.payload?.notes ?? ""} ${l.payload?.stop_reason ?? ""} ${l.spool_name} ${chargedLabelForLog(l)}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [allLogs, spoolFilter, userFilter, statusFilter, searchQuery]);
+  }, [allLogs, spoolFilter, userFilter, statusFilter, searchQuery, snapshot.group_members]);
 
   const partnerName =
     snapshot.group_members.find((m) => m.user_id !== snapshot.session_user_id)?.display_name ??
@@ -401,31 +449,59 @@ export function LogsView({ snapshot, onUpdated, onRequestUnlock }: LogsViewProps
                   className="rounded-xl apple-well p-3 space-y-2.5 text-xs"
                 >
                   <div className="flex flex-wrap items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="font-mono font-medium truncate">{proj.filename}</div>
-                      <div
-                        className="flex flex-wrap items-center gap-2 mt-1 text-[11px]"
-                        style={{ color: "var(--ink-2)" }}
-                      >
-                        <span
-                          className="px-2 py-0.5 rounded-full font-medium"
-                          style={{
-                            backgroundColor: isCancelled
-                              ? "var(--danger-soft)"
-                              : "var(--ok-soft)",
-                            color: isCancelled ? "var(--danger)" : "var(--ok)",
-                          }}
+                    <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                      {proj.preview_url && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPreviewModal({
+                              src: proj.preview_url!,
+                              title: proj.filename,
+                            })
+                          }
+                          className="shrink-0 w-13 h-13 rounded-xl overflow-hidden border apple-surface cursor-zoom-in"
+                          style={{ borderColor: "var(--hairline-strong)" }}
+                          title="Ingrandisci anteprima 3D"
                         >
-                          {isCancelled ? "Annullata" : "Completata"} ({proj.progress_pct.toFixed(0)}%)
-                        </span>
-                        <span className="tabular-nums font-semibold" style={{ color: "var(--ink-1)" }}>
-                          {proj.used_grams.toFixed(1)}g
-                        </span>
-                        {proj.created_at_ts > 0 && (
-                          <span>
-                            {new Date(proj.created_at_ts * 1000).toLocaleString("it-IT")}
+                          <img
+                            src={proj.preview_url}
+                            alt={`Anteprima 3D ${proj.filename}`}
+                            loading="lazy"
+                            onError={(e) => {
+                              (e.currentTarget.parentElement as HTMLElement | null)?.classList.add(
+                                "hidden",
+                              );
+                            }}
+                            className="w-full h-full object-cover"
+                          />
+                        </button>
+                      )}
+                      <div className="min-w-0">
+                        <div className="font-mono font-medium truncate">{proj.filename}</div>
+                        <div
+                          className="flex flex-wrap items-center gap-2 mt-1 text-[11px]"
+                          style={{ color: "var(--ink-2)" }}
+                        >
+                          <span
+                            className="px-2 py-0.5 rounded-full font-medium"
+                            style={{
+                              backgroundColor: isCancelled
+                                ? "var(--danger-soft)"
+                                : "var(--ok-soft)",
+                              color: isCancelled ? "var(--danger)" : "var(--ok)",
+                            }}
+                          >
+                            {isCancelled ? "Annullata" : "Completata"} ({proj.progress_pct.toFixed(0)}%)
                           </span>
-                        )}
+                          <span className="tabular-nums font-semibold" style={{ color: "var(--ink-1)" }}>
+                            {proj.used_grams.toFixed(1)}g
+                          </span>
+                          {proj.created_at_ts > 0 && (
+                            <span>
+                              {new Date(proj.created_at_ts * 1000).toLocaleString("it-IT")}
+                            </span>
+                          )}
+                        </div>
                       </div>
                     </div>
 
@@ -710,103 +786,127 @@ export function LogsView({ snapshot, onUpdated, onRequestUnlock }: LogsViewProps
             const wasReverted = revertedTargetIds.has(entry.id);
             const badge = statusBadge(entry.status, isUndoRow);
             const saved = entry.payload?.saved_grams ?? 0;
+            const chargedLabel = chargedLabelForLog(entry);
+            const thumbSrc = entry.payload?.thumbnail_data_url ?? null;
             const canUndo =
               !isUndoRow &&
               !wasReverted &&
               !entry.decrypt_error &&
               entry.payload !== null &&
-              Math.abs(entry.grams_deducted) > 0.001;
+              (Math.abs(entry.grams_deducted) > 0.001 ||
+                entry.status === "completed" ||
+                entry.status === "cancelled");
 
             return (
               <div
                 key={entry.id}
-                className="rounded-2xl apple-surface p-3.5 space-y-1.5"
+                className="rounded-2xl apple-surface p-3.5 flex items-start gap-3"
                 style={{ opacity: wasReverted ? 0.68 : 1 }}
               >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-mono text-xs font-medium truncate">
-                    {entry.payload?.filename ?? "Record cifrato"}
-                  </span>
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    {wasReverted && (
-                      <span
-                        className="px-2 py-0.5 text-[11px] rounded-full font-medium"
-                        style={{ backgroundColor: "var(--surface-well)", color: "var(--ink-2)" }}
-                      >
-                        Annullato
-                      </span>
-                    )}
-                    <span
-                      className="px-2 py-0.5 text-[11px] rounded-full font-medium"
-                      style={{ backgroundColor: badge.bg, color: badge.fg }}
-                    >
-                      {badge.label}
-                    </span>
-                  </div>
-                </div>
-
-                {entry.decrypt_error ? (
-                  <div className="flex items-center justify-between gap-2 text-xs">
-                    <span className="flex items-center gap-1.5" style={{ color: "var(--warn)" }}>
-                      <LockKeyhole className="w-3.5 h-3.5 shrink-0" />
-                      {formatUserError(entry.decrypt_error)}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={onRequestUnlock}
-                      className="tactile-btn px-2.5 py-1 rounded-lg apple-well font-medium shrink-0 cursor-pointer"
-                    >
-                      Reinserisci passphrase
-                    </button>
-                  </div>
-                ) : (
-                  <div
-                    className="flex flex-wrap items-center justify-between gap-2 text-xs"
-                    style={{ color: "var(--ink-2)" }}
+                {thumbSrc && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setPreviewModal({
+                        src: thumbSrc,
+                        title: entry.payload?.filename ?? "Anteprima 3D",
+                      })
+                    }
+                    className="shrink-0 w-13 h-13 rounded-xl overflow-hidden border apple-well cursor-zoom-in"
+                    style={{ borderColor: "var(--hairline-strong)" }}
+                    title="Ingrandisci anteprima 3D"
                   >
-                    <span>
-                      {entry.spool_name} ·{" "}
-                      <strong style={{ color: "var(--ink-1)" }}>
-                        {entry.user_display_name}
-                      </strong>
-                      {entry.payload?.stopped_at_layer != null &&
-                        ` · Stop L${entry.payload.stopped_at_layer}/${entry.payload.total_layers}`}
+                    <img
+                      src={thumbSrc}
+                      alt={`Anteprima 3D ${entry.payload?.filename ?? "stampa"}`}
+                      className="w-full h-full object-cover"
+                    />
+                  </button>
+                )}
+                <div className="min-w-0 flex-1 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono text-xs font-medium truncate">
+                      {entry.payload?.filename ?? "Record cifrato"}
                     </span>
-                    <span className="tabular-nums">
-                      {entry.grams_deducted < 0 ? "Ripristinati " : "Scalati "}
-                      <strong style={{ color: "var(--ink-1)" }}>
-                        {Math.abs(entry.grams_deducted).toFixed(1)}g
-                      </strong>
-                      {entry.status === "cancelled" && saved > 0.05 && (
-                        <span className="ml-1.5 font-medium" style={{ color: "var(--ok)" }}>
-                          (risparmiati {saved.toFixed(1)}g)
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {wasReverted && (
+                        <span
+                          className="px-2 py-0.5 text-[11px] rounded-full font-medium"
+                          style={{ backgroundColor: "var(--surface-well)", color: "var(--ink-2)" }}
+                        >
+                          Annullato
                         </span>
                       )}
-                    </span>
+                      <span
+                        className="px-2 py-0.5 text-[11px] rounded-full font-medium"
+                        style={{ backgroundColor: badge.bg, color: badge.fg }}
+                      >
+                        {badge.label}
+                      </span>
+                    </div>
                   </div>
-                )}
 
-                <div
-                  className="flex flex-wrap items-center justify-between gap-2 text-[11px]"
-                  style={{ color: "var(--ink-3)" }}
-                >
-                  <span>{new Date(entry.created_at).toLocaleString("it-IT")}</span>
-                  <div className="flex items-center gap-2">
-                    {entry.payload?.notes && (
-                      <span style={{ color: "var(--ink-2)" }}>{entry.payload.notes}</span>
-                    )}
-                    {canUndo && (
+                  {entry.decrypt_error ? (
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="flex items-center gap-1.5" style={{ color: "var(--warn)" }}>
+                        <LockKeyhole className="w-3.5 h-3.5 shrink-0" />
+                        {formatUserError(entry.decrypt_error)}
+                      </span>
                       <button
                         type="button"
-                        disabled={undoingId === entry.id}
-                        onClick={() => handleUndoLog(entry.id)}
-                        className="tactile-btn inline-flex items-center gap-1 px-2 py-0.5 rounded-lg apple-well font-medium cursor-pointer disabled:opacity-50"
-                        style={{ color: "var(--ink-1)" }}
+                        onClick={onRequestUnlock}
+                        className="tactile-btn px-2.5 py-1 rounded-lg apple-well font-medium shrink-0 cursor-pointer"
                       >
-                        <Undo2 className="w-3 h-3" />
-                        {undoingId === entry.id ? "Annullamento..." : "Annulla"}
+                        Reinserisci passphrase
                       </button>
-                    )}
+                    </div>
+                  ) : (
+                    <div
+                      className="flex flex-wrap items-center justify-between gap-2 text-xs"
+                      style={{ color: "var(--ink-2)" }}
+                    >
+                      <span>
+                        {entry.spool_name} ·{" "}
+                        <strong style={{ color: "var(--ink-1)" }}>{chargedLabel}</strong>
+                        {entry.payload?.stopped_at_layer != null &&
+                          ` · Stop L${entry.payload.stopped_at_layer}/${entry.payload.total_layers}`}
+                      </span>
+                      <span className="tabular-nums">
+                        {entry.grams_deducted < 0 ? "Ripristinati " : "Scalati "}
+                        <strong style={{ color: "var(--ink-1)" }}>
+                          {Math.abs(entry.grams_deducted).toFixed(1)}g
+                        </strong>
+                        {entry.status === "cancelled" && saved > 0.05 && (
+                          <span className="ml-1.5 font-medium" style={{ color: "var(--ok)" }}>
+                            (risparmiati {saved.toFixed(1)}g)
+                          </span>
+                        )}
+                      </span>
+                    </div>
+                  )}
+
+                  <div
+                    className="flex flex-wrap items-center justify-between gap-2 text-[11px]"
+                    style={{ color: "var(--ink-3)" }}
+                  >
+                    <span>{new Date(entry.created_at).toLocaleString("it-IT")}</span>
+                    <div className="flex items-center gap-2">
+                      {entry.payload?.notes && (
+                        <span style={{ color: "var(--ink-2)" }}>{entry.payload.notes}</span>
+                      )}
+                      {canUndo && (
+                        <button
+                          type="button"
+                          disabled={undoingId === entry.id}
+                          onClick={() => handleUndoLog(entry.id)}
+                          className="tactile-btn inline-flex items-center gap-1 px-2 py-0.5 rounded-lg apple-well font-medium cursor-pointer disabled:opacity-50"
+                          style={{ color: "var(--ink-1)" }}
+                        >
+                          <Undo2 className="w-3 h-3" />
+                          {undoingId === entry.id ? "Annullamento..." : "Annulla"}
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </div>
               </div>
@@ -825,6 +925,43 @@ export function LogsView({ snapshot, onUpdated, onRequestUnlock }: LogsViewProps
           >
             {loadingMore ? "Caricamento..." : "Carica altri log"}
           </button>
+        </div>
+      )}
+
+      {previewModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Anteprima 3D ${previewModal.title}`}
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setPreviewModal(null)}
+        >
+          <div
+            className="max-w-md w-full rounded-2xl apple-sheet p-4 space-y-3"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-mono text-xs font-semibold truncate">
+                {previewModal.title}
+              </span>
+              <button
+                type="button"
+                onClick={() => setPreviewModal(null)}
+                className="tactile-btn p-1.5 rounded-lg cursor-pointer"
+                style={{ color: "var(--ink-2)" }}
+                aria-label="Chiudi anteprima"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="rounded-xl overflow-hidden apple-well flex items-center justify-center bg-black/20">
+              <img
+                src={previewModal.src}
+                alt={previewModal.title}
+                className="max-h-[60vh] w-auto object-contain"
+              />
+            </div>
+          </div>
         </div>
       )}
     </div>

@@ -11,11 +11,12 @@ use crate::core::spool_engine::{
     DEFAULT_ACE_SPOOL_GRAMS, DEFAULT_LOW_THRESHOLD_GRAMS,
 };
 use crate::lifecycle::ipc_server::data_dir;
+use crate::lifecycle::slicer_config::{inspect_default_slicer_hook_status, SlicerHookStatus};
 use crate::lifecycle::slicer_watcher::{discover_slicer_path, notify_smart_exit_ready};
 use crate::lifecycle::tray::update_tray_tooltip;
 use crate::printer::anycubic_cloud::{
-    AceSlotReading, AnycubicCloudClient, AnycubicPrinterSummary, CloudProjectRecord,
-    TokenRefreshCallback, DEFAULT_HISTORY_SINCE_TS,
+    fetch_thumbnail_data_url, AceSlotReading, AnycubicCloudClient, AnycubicPrinterSummary,
+    CloudProjectRecord, TokenRefreshCallback, DEFAULT_HISTORY_SINCE_TS,
 };
 use crate::printer::mock::{MockController, MockPrinterClient};
 use crate::printer::{PrinterClient, PrinterState, PrinterTelemetry};
@@ -70,6 +71,8 @@ pub struct AppSettings {
     pub telegram_chat_id: Option<i64>,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    #[serde(default = "default_true")]
+    pub auto_configure_slicer_hook: bool,
 }
 
 impl Default for AppSettings {
@@ -89,6 +92,7 @@ impl Default for AppSettings {
             telegram_bot_token: String::new(),
             telegram_chat_id: None,
             auto_check_updates: true,
+            auto_configure_slicer_hook: true,
         }
     }
 }
@@ -141,6 +145,7 @@ pub struct BootstrapSnapshot {
     pub last_sync_at: Option<DateTime<Utc>>,
     pub pending_exit_after_print: bool,
     pub hook_command: String,
+    pub slicer_hook_status: SlicerHookStatus,
     pub available_update: Option<UpdateInfo>,
 }
 
@@ -1121,6 +1126,11 @@ impl AppState {
             });
         }
 
+        let thumbnail_data_url = match proj.preview_url.as_deref() {
+            Some(url) => fetch_thumbnail_data_url(url).await,
+            None => None,
+        };
+
         let mut optimistic_entries: Vec<DecryptedLogEntry> = Vec::with_capacity(plans.len());
         for plan in &plans {
             let mut slot_breakdown = BTreeMap::new();
@@ -1147,6 +1157,7 @@ impl AppState {
                 },
                 notes: "Sync Cloud".to_string(),
                 undo_deductions: Some(plan.user_deductions.clone()),
+                thumbnail_data_url: thumbnail_data_url.clone(),
             };
             let aad = format!("{}:{}", group.id, plan.spool_id);
             let blob = cipher.encrypt_json(&payload, aad.as_bytes())?;
@@ -1772,6 +1783,7 @@ impl AppState {
                     String::new()
                 },
                 undo_deductions: Some(plan.user_deductions.clone()),
+                thumbnail_data_url: map.as_ref().and_then(|m| m.thumbnail_data_url.clone()),
             };
 
             let aad = format!("{}:{}", group.id, plan.spool_id);
@@ -1892,6 +1904,7 @@ impl AppState {
             .ok()
             .and_then(|p| p.parent().map(|d| d.join("spoolsplit-hook.exe")))
             .unwrap_or_else(|| PathBuf::from("spoolsplit-hook.exe"));
+        let slicer_hook_status = inspect_default_slicer_hook_status();
 
         BootstrapSnapshot {
             settings,
@@ -1924,6 +1937,7 @@ impl AppState {
             last_sync_at,
             pending_exit_after_print,
             hook_command: format!("\"{}\"", hook_exe.display()),
+            slicer_hook_status,
             available_update,
         }
     }
@@ -2785,6 +2799,7 @@ mod tests {
             created_at_ts: 1_798_900_000,
             materials: Vec::new(),
             active_slot: Some(0),
+            preview_url: None,
         }];
 
         state
@@ -2985,6 +3000,7 @@ mod tests {
                 created_at_ts: 1_798_900_000,
                 materials: Vec::new(),
                 active_slot: Some(0),
+                preview_url: None,
             },
             CloudProjectRecord {
                 project_id: "proj-dl-2".to_string(),
@@ -2998,6 +3014,7 @@ mod tests {
                 created_at_ts: 1_798_900_100,
                 materials: Vec::new(),
                 active_slot: Some(0),
+                preview_url: None,
             },
         ];
 
@@ -3204,6 +3221,7 @@ mod tests {
                 },
             ],
             active_slot: Some(0),
+            preview_url: None,
         }];
 
         let mut overrides = BTreeMap::new();

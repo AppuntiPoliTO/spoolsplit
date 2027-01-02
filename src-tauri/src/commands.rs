@@ -3,8 +3,9 @@ use crate::core::crypto::{
 };
 use crate::core::gcode_parser::{parse_gcode_file, parse_gcode_reader};
 use crate::core::spool_engine::{
-    build_partial_split_quotas, compute_friend_balance, round2, PrintAssignment, PrintLogPayload,
-    PrintLogStatus, SplitAllocationMode, UserDeduction,
+    build_partial_split_quotas, compute_friend_balance,
+    compute_logged_print_deductions_for_spool, round2, LoggedPrintDeductionInput, PrintAssignment,
+    PrintLogPayload, PrintLogStatus, SplitAllocationMode, UserDeduction,
 };
 use crate::lifecycle::slicer_watcher::discover_slicer_path;
 use crate::printer::anycubic_cloud::{AnycubicPrinterSummary, CloudDiagnosticReport};
@@ -602,6 +603,7 @@ pub async fn calibrate_spool(
     split_mode: SplitAllocationMode,
     custom_my_remaining: Option<f64>,
     notes: Option<String>,
+    replay_logged_prints: Option<bool>,
 ) -> Result<BootstrapSnapshot, String> {
     let group = state
         .active_group
@@ -629,16 +631,12 @@ pub async fn calibrate_spool(
 
     let spools_snapshot = state.spools.read().await.clone();
     let existing_spool = spools_snapshot.iter().find(|s| s.id == spool_id).cloned();
-    let preserve_initial = existing_spool
-        .as_ref()
-        .map(|s| !s.needs_setup)
-        .unwrap_or(true);
     let prev_total: f64 = existing_spool
         .as_ref()
         .map(|s| s.total_remaining_grams())
         .unwrap_or(0.0);
 
-    let (quotas, partner_reserved) = build_partial_split_quotas(
+    let (mut quotas, partner_reserved) = build_partial_split_quotas(
         nominal_total_grams,
         actual_remaining_grams,
         split_mode,
@@ -647,7 +645,54 @@ pub async fn calibrate_spool(
         partner_uid,
     );
 
-    let delta_total = round2(prev_total - actual_remaining_grams);
+    let should_replay = replay_logged_prints.unwrap_or(false);
+    let mut logged_by_user: BTreeMap<Uuid, f64> = BTreeMap::new();
+    if should_replay {
+        let logs_snap = state.logs.read().await.clone();
+        let inputs: Vec<LoggedPrintDeductionInput> = logs_snap
+            .into_iter()
+            .map(|l| LoggedPrintDeductionInput {
+                id: l.id,
+                spool_id: l.spool_id,
+                user_id: l.user_id,
+                status: l.status,
+                grams_deducted: l.grams_deducted,
+                reverted_log_id: l.reverted_log_id,
+                payload: l.payload,
+            })
+            .collect();
+        let member_ids: Vec<Uuid> = members.iter().map(|m| m.user_id).collect();
+        logged_by_user = compute_logged_print_deductions_for_spool(spool_id, &inputs, &member_ids);
+
+        for q in &mut quotas {
+            // Starting level entered by user is the initial quota before already-logged prints
+            q.initial_grams = q.remaining_grams;
+            let spent = logged_by_user.get(&q.user_id).copied().unwrap_or(0.0);
+            q.remaining_grams = round2(q.remaining_grams - spent);
+        }
+    }
+
+    let final_total: f64 = round2(quotas.iter().map(|q| q.remaining_grams).sum());
+    let exceeds_existing_initial = existing_spool
+        .as_ref()
+        .map(|s| {
+            quotas.iter().any(|q| {
+                s.quota_for_user(q.user_id)
+                    .map(|eq| q.remaining_grams > eq.initial_grams + 0.01)
+                    .unwrap_or(false)
+            })
+        })
+        .unwrap_or(true);
+    let nominal_changed = existing_spool
+        .as_ref()
+        .map(|s| (nominal_total_grams - s.initial_total_grams).abs() > 0.01)
+        .unwrap_or(true);
+    let preserve_initial = !should_replay
+        && !nominal_changed
+        && !exceeds_existing_initial
+        && existing_spool.as_ref().map(|s| !s.needs_setup).unwrap_or(false);
+
+    let delta_total = round2(prev_total - final_total);
     let undo_deductions: Vec<UserDeduction> = quotas
         .iter()
         .filter_map(|q| {
@@ -668,6 +713,7 @@ pub async fn calibrate_spool(
         })
         .collect();
 
+    let spent_total: f64 = round2(logged_by_user.values().sum());
     let log_id = Uuid::new_v4();
     let payload = PrintLogPayload {
         filename: "Calibrazione bobina".to_string(),
@@ -687,16 +733,24 @@ pub async fn calibrate_spool(
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| {
-                format!(
-                    "Calibrata da {:.1}g a {:.1}g residui (su {:.0}g nominali)",
-                    prev_total, actual_remaining_grams, nominal_total_grams
-                )
+                if should_replay {
+                    format!(
+                        "Peso iniziale {:.1}g − stampe già loggate {:.1}g = {:.1}g residui",
+                        actual_remaining_grams, spent_total, final_total
+                    )
+                } else {
+                    format!(
+                        "Calibrata da {:.1}g a {:.1}g residui (su {:.0}g nominali)",
+                        prev_total, final_total, nominal_total_grams
+                    )
+                }
             }),
         undo_deductions: if undo_deductions.is_empty() {
             None
         } else {
             Some(undo_deductions)
         },
+        thumbnail_data_url: None,
     };
     let aad = format!("{}:{}", group.id, spool_id);
     let blob = cipher
@@ -838,6 +892,7 @@ pub async fn settle_friend_balance(
                 settle_amount
             ),
             undo_deductions: Some(settle_deductions.clone()),
+            thumbnail_data_url: None,
         };
         let aad = format!("{}:{}", group.id, debt.spool_id);
         let blob = cipher
@@ -935,6 +990,7 @@ pub async fn adjust_spool_manual(
         stop_reason: "Rettifica manuale".to_string(),
         notes,
         undo_deductions: Some(deductions.clone()),
+        thumbnail_data_url: None,
     };
 
     let aad = format!("{}:{}", group.id, spool_id);
@@ -1051,6 +1107,7 @@ pub async fn undo_print_log(
         stop_reason: "Annullamento / Undo operazione".to_string(),
         notes: format!("Ripristino operazione {}", target.id),
         undo_deductions: Some(reverse_deductions.clone()),
+        thumbnail_data_url: None,
     };
 
     let aad = format!("{}:{}", group.id, target.spool_id);
@@ -1812,6 +1869,28 @@ pub async fn install_app_update(
 }
 
 #[tauri::command]
+pub async fn install_slicer_hook(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<BootstrapSnapshot, String> {
+    crate::lifecycle::slicer_config::install_default_slicer_hook().map_err(|e| e.to_string())?;
+    let snap = state.snapshot().await;
+    let _ = app.emit("state:updated", &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn remove_slicer_hook(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<BootstrapSnapshot, String> {
+    crate::lifecycle::slicer_config::remove_default_slicer_hook().map_err(|e| e.to_string())?;
+    let snap = state.snapshot().await;
+    let _ = app.emit("state:updated", &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
 pub async fn mock_start_sample_print(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1921,6 +2000,7 @@ mod tests {
             stop_reason: "Completata".to_string(),
             notes: String::new(),
             undo_deductions: None,
+            thumbnail_data_url: None,
         };
         let aad = format!("{group_id}:{spool_id}");
         let blob = owner_cipher.encrypt_json(&payload, aad.as_bytes()).unwrap();
