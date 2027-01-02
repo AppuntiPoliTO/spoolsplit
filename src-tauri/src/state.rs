@@ -149,6 +149,7 @@ pub struct AppState {
     pub app_handle_slot: RwLock<Option<AppHandle>>,
     pub last_live_telemetry_push: RwLock<Option<(std::time::Instant, PrinterState)>>,
     pub last_ace_snapshot: RwLock<Option<(String, bool, Vec<AceSlotReading>)>>,
+    pub ace_sync_lock: tokio::sync::Mutex<()>,
 }
 
 impl AppState {
@@ -219,6 +220,7 @@ impl AppState {
             app_handle_slot: RwLock::new(None),
             last_live_telemetry_push: RwLock::new(None),
             last_ace_snapshot: RwLock::new(None),
+            ace_sync_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -1092,6 +1094,13 @@ impl AppState {
         printer_online: bool,
         ace_slots: &[AceSlotReading],
     ) -> Result<()> {
+        let _ace_guard = self.ace_sync_lock.lock().await;
+        *self.last_ace_snapshot.write().await = Some((
+            printer_name.to_string(),
+            printer_online,
+            ace_slots.to_vec(),
+        ));
+
         let supa = self.supabase.read().await.clone();
         if let Ok(updated_group) = supa
             .update_group_printer_status(*group_id, Some(printer_name), printer_online, ace_slots)
@@ -1107,6 +1116,8 @@ impl AppState {
         let Some(sess) = self.session.read().await.clone() else {
             return Ok(());
         };
+        // Pull fresh remote spools first so concurrent restarts/PCs never reconcile against a stale or empty local cache
+        let _ = self.sync_from_remote(*group_id).await;
         let members = self.group_members.read().await.clone();
         let existing_spools = self.spools.read().await.clone();
         let low_thr = self.settings.read().await.default_low_threshold_grams;
@@ -1668,6 +1679,7 @@ mod tests {
             app_handle_slot: RwLock::new(None),
             last_live_telemetry_push: RwLock::new(None),
             last_ace_snapshot: RwLock::new(None),
+            ace_sync_lock: tokio::sync::Mutex::new(()),
         }
     }
 

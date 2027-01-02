@@ -989,27 +989,18 @@ pub async fn save_anycubic_cloud_config(
     let snap = state.snapshot().await;
     let _ = app.emit("state:updated", &snap);
 
-    // Kick off initial Cloud/ACE discovery in the background so saving never blocks the UI
+    // Refresh printer list in the background without racing restart_printer_monitor's ACE sync
     let bg_app = app.clone();
-    let bg_group_id = group.id;
     tauri::async_runtime::spawn(async move {
         let st = bg_app.state::<AppState>();
         if let Ok(client) = st.build_cloud_client().await {
-            if let Ok(Ok((telemetry, printers, _))) = tokio::time::timeout(
+            if let Ok(Ok((printers, _))) = tokio::time::timeout(
                 std::time::Duration::from_secs(12),
-                client.poll_once(),
+                client.fetch_printers(),
             )
             .await
             {
                 *st.cloud_printers.write().await = printers;
-                let _ = st
-                    .apply_ace_and_printer_sync(
-                        &bg_group_id,
-                        &telemetry.printer_name,
-                        telemetry.printer_online,
-                        &telemetry.ace_slots,
-                    )
-                    .await;
                 let bg_snap = st.snapshot().await;
                 let _ = bg_app.emit("state:updated", &bg_snap);
             }

@@ -967,4 +967,35 @@ mod tests {
         assert_eq!(balance.per_spool_debts[1].debtor_user_id, partner);
         assert_eq!(balance.per_spool_debts[1].amount_grams, 10.0);
     }
+
+    #[test]
+    fn reconcile_ace_slots_is_idempotent_when_mounted_spools_match() {
+        let me = Uuid::new_v4();
+        let partner = Uuid::new_v4();
+        let slots = [
+            (1u8, "PETG", "#212721"),
+            (2u8, "PETG", "#FFEC3D"),
+            (3u8, "PETG", "#EE00EE"),
+            (4u8, "PETG", "#FFFFFF"),
+        ];
+        let mut spools = Vec::new();
+        let mut readings = Vec::new();
+        for (idx, mat, hex) in slots {
+            let mut sp = sample_spool(me, partner, 500.0, 500.0, idx);
+            sp.name = format!("ACE #{idx} · {mat}");
+            sp.material = mat.to_string();
+            sp.color_hex = hex.to_string();
+            spools.push(sp);
+            readings.push(AceSlotReading {
+                slot_index: idx,
+                loaded: true,
+                material: mat.to_string(),
+                color_hex: hex.to_string(),
+                sku: None,
+            });
+        }
+
+        let actions = reconcile_ace_slots(&readings, &spools);
+        assert!(actions.is_empty());
+    }
 }
