@@ -1043,7 +1043,7 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
           <div>
             <h2 className="text-[15px] font-semibold tracking-tight">Aggiornamenti</h2>
             <p className="text-[11px]" style={{ color: "var(--ink-2)" }}>
-              Versione corrente: v{updateInfo?.current_version ?? "0.1.2"}
+              Versione corrente: v{updateInfo?.current_version ?? "0.1.3"}
             </p>
           </div>
           <div className="flex items-center gap-2">

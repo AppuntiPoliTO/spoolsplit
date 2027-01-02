@@ -90,9 +90,15 @@ export function SpoolSetupModal({
     };
   }, [open, busy, onClose]);
 
+  const spoolId = spool?.id ?? null;
+
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setBusy(false);
+      return;
+    }
     setError(null);
+    setBusy(false);
     if (spool && initialTab === "replace") {
       setTab("replace");
       setName("");
@@ -152,7 +158,22 @@ export function SpoolSetupModal({
       setCustomMyGrams("500");
       setCalibrateNotes("");
     }
-  }, [open, spool, initialTab, initialAceSlot, defaultLowThreshold, myUserId]);
+  }, [open, spoolId, initialTab, initialAceSlot, defaultLowThreshold, myUserId]);
+
+  const withTimeout = <T,>(promise: Promise<T>, ms: number, msg: string): Promise<T> =>
+    new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(msg)), ms);
+      promise.then(
+        (v) => {
+          clearTimeout(timer);
+          resolve(v);
+        },
+        (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      );
+    });
 
   if (!open) return null;
 
@@ -200,19 +221,23 @@ export function SpoolSetupModal({
     setBusy(true);
     try {
       const parsedThreshold = lowThreshold === "" ? 0 : Number(lowThreshold);
-      const snap = await api.createSpool({
-        name: name.trim(),
-        material: material.trim(),
-        colorHex,
-        initialTotalGrams: nominalNum,
-        aceSlot: aceSlot === "" ? null : Number(aceSlot),
-        lowThresholdGrams: Number.isFinite(parsedThreshold) ? Math.max(0, parsedThreshold) : 50,
-        myInitialGrams: splitMode === "custom" ? previewMine : null,
-        actualRemainingGrams: netRemaining,
-        splitMode: mapSplitModeToBackend(splitMode),
-        needsSetup: false,
-        costEur: parsedCost,
-      });
+      const snap = await withTimeout(
+        api.createSpool({
+          name: name.trim(),
+          material: material.trim(),
+          colorHex,
+          initialTotalGrams: nominalNum,
+          aceSlot: aceSlot === "" ? null : Number(aceSlot),
+          lowThresholdGrams: Number.isFinite(parsedThreshold) ? Math.max(0, parsedThreshold) : 50,
+          myInitialGrams: splitMode === "custom" ? previewMine : null,
+          actualRemainingGrams: netRemaining,
+          splitMode: mapSplitModeToBackend(splitMode),
+          needsSetup: false,
+          costEur: parsedCost,
+        }),
+        20000,
+        "Timeout salvataggio bobina (20s): controlla la connessione e riprova.",
+      );
       onUpdated(snap);
       onClose();
     } catch (err) {
@@ -229,18 +254,22 @@ export function SpoolSetupModal({
     setBusy(true);
     try {
       const parsedThreshold = lowThreshold === "" ? 0 : Number(lowThreshold);
-      const snap = await api.replaceAceSpool({
-        oldSpoolId: spool.id,
-        name: name.trim(),
-        material: material.trim(),
-        colorHex,
-        initialTotalGrams: nominalNum,
-        lowThresholdGrams: Number.isFinite(parsedThreshold) ? Math.max(0, parsedThreshold) : 50,
-        myInitialGrams: splitMode === "custom" ? previewMine : null,
-        actualRemainingGrams: netRemaining,
-        splitMode: mapSplitModeToBackend(splitMode),
-        costEur: parsedCost,
-      });
+      const snap = await withTimeout(
+        api.replaceAceSpool({
+          oldSpoolId: spool.id,
+          name: name.trim(),
+          material: material.trim(),
+          colorHex,
+          initialTotalGrams: nominalNum,
+          lowThresholdGrams: Number.isFinite(parsedThreshold) ? Math.max(0, parsedThreshold) : 50,
+          myInitialGrams: splitMode === "custom" ? previewMine : null,
+          actualRemainingGrams: netRemaining,
+          splitMode: mapSplitModeToBackend(splitMode),
+          costEur: parsedCost,
+        }),
+        20000,
+        "Timeout sostituzione bobina (20s): controlla la connessione e riprova.",
+      );
       onUpdated(snap);
       onClose();
     } catch (err) {
@@ -256,27 +285,18 @@ export function SpoolSetupModal({
     setError(null);
     setBusy(true);
     try {
-      if (Math.abs(nominalNum - spool.initial_total_grams) > 0.01) {
-        await api.updateSpoolDetails({
+      const snap = await withTimeout(
+        api.calibrateSpool({
           spoolId: spool.id,
-          name: spool.name,
-          material: spool.material,
-          colorHex: spool.color_hex,
-          initialTotalGrams: nominalNum,
-          aceSlot: spool.ace_slot,
-          lowThresholdGrams: spool.low_threshold_grams,
-          needsSetup: false,
-          costEur: spool.cost_eur,
-        });
-      }
-      const snap = await api.calibrateSpool({
-        spoolId: spool.id,
-        nominalTotalGrams: nominalNum,
-        actualRemainingGrams: netRemaining,
-        splitMode: mapSplitModeToBackend(splitMode),
-        customMyRemaining: splitMode === "custom" ? previewMine : null,
-        notes: calibrateNotes.trim() || null,
-      });
+          nominalTotalGrams: nominalNum,
+          actualRemainingGrams: netRemaining,
+          splitMode: mapSplitModeToBackend(splitMode),
+          customMyRemaining: splitMode === "custom" ? previewMine : null,
+          notes: calibrateNotes.trim() || null,
+        }),
+        20000,
+        "Timeout salvataggio calibrazione (20s): controlla la connessione e riprova.",
+      );
       onUpdated(snap);
       onClose();
     } catch (err) {
@@ -293,17 +313,21 @@ export function SpoolSetupModal({
     setBusy(true);
     try {
       const parsedThreshold = lowThreshold === "" ? 0 : Number(lowThreshold);
-      const snap = await api.updateSpoolDetails({
-        spoolId: spool.id,
-        name: name.trim(),
-        material: material.trim(),
-        colorHex,
-        initialTotalGrams: nominalNum,
-        aceSlot: aceSlot === "" ? null : Number(aceSlot),
-        lowThresholdGrams: Number.isFinite(parsedThreshold) ? Math.max(0, parsedThreshold) : 50,
-        needsSetup: false,
-        costEur: parsedCost,
-      });
+      const snap = await withTimeout(
+        api.updateSpoolDetails({
+          spoolId: spool.id,
+          name: name.trim(),
+          material: material.trim(),
+          colorHex,
+          initialTotalGrams: nominalNum,
+          aceSlot: aceSlot === "" ? null : Number(aceSlot),
+          lowThresholdGrams: Number.isFinite(parsedThreshold) ? Math.max(0, parsedThreshold) : 50,
+          needsSetup: false,
+          costEur: parsedCost,
+        }),
+        20000,
+        "Timeout modifica bobina (20s): controlla la connessione e riprova.",
+      );
       onUpdated(snap);
       onClose();
     } catch (err) {
@@ -325,14 +349,18 @@ export function SpoolSetupModal({
     setError(null);
     setBusy(true);
     try {
-      const snap = await api.adjustSpoolManual({
-        spoolId: spool.id,
-        targetUserId: adjustTarget,
-        gramsDeltaDeduct: deltaDeduct,
-        notes:
-          adjustNotes.trim() ||
-          (adjustDirection === "deduct" ? "Rettifica: scarico manuale" : "Rettifica: aggiunta manuale"),
-      });
+      const snap = await withTimeout(
+        api.adjustSpoolManual({
+          spoolId: spool.id,
+          targetUserId: adjustTarget,
+          gramsDeltaDeduct: deltaDeduct,
+          notes:
+            adjustNotes.trim() ||
+            (adjustDirection === "deduct" ? "Rettifica: scarico manuale" : "Rettifica: aggiunta manuale"),
+        }),
+        20000,
+        "Timeout rettifica bobina (20s): controlla la connessione e riprova.",
+      );
       onUpdated(snap);
       onClose();
     } catch (err) {

@@ -694,6 +694,22 @@ pub async fn calibrate_spool(
         .map_err(|e| e.to_string())?;
 
     let supa = state.supabase.read().await.clone();
+    if let Some(ref existing) = existing_spool {
+        if (nominal_total_grams - existing.initial_total_grams).abs() > 0.01 {
+            supa.update_spool_details(
+                spool_id,
+                &existing.name,
+                &existing.material,
+                &existing.color_hex,
+                nominal_total_grams,
+                existing.low_threshold_grams,
+                existing.needs_setup,
+                existing.cost_eur,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+    }
     supa.calibrate_spool_quotas(
         spool_id,
         &quotas,
