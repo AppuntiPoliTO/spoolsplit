@@ -13,6 +13,8 @@ export interface GroupRecord {
   name: string;
   invite_code: string;
   kdf_salt: string;
+  key_canary?: string | null;
+  key_canary_nonce?: string | null;
   created_by: string;
   created_at: string;
   connected_printer_name?: string | null;
@@ -51,6 +53,8 @@ export interface SpoolRow {
   source?: string;
   low_threshold_grams: number;
   archived: boolean;
+  needs_setup?: boolean;
+  partner_reserved_remaining?: number | null;
   updated_at: string;
   spool_quotas: SpoolQuotaRow[];
 }

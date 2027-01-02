@@ -7,6 +7,12 @@ const ARGON2_ITERATIONS = 3;
 const ARGON2_PARALLELISM = 1;
 const KEY_BYTES = 32;
 const NONCE_BYTES = 12;
+const CANARY_MAGIC = "spoolsplit_canary";
+
+interface CanaryPayload {
+  v: number;
+  magic: string;
+}
 
 function getSubtleCrypto(): SubtleCrypto {
   const subtle = globalThis.crypto?.subtle;
@@ -35,12 +41,20 @@ export function bytesToBase64(bytes: Uint8Array): string {
   return globalThis.btoa(bin);
 }
 
-export function buildLogAad(groupId: string, spoolId: string): Uint8Array<ArrayBuffer> {
-  const encoded = new TextEncoder().encode(`${groupId}:${spoolId}`);
+function toUtf8Buffer(text: string): Uint8Array<ArrayBuffer> {
+  const encoded = new TextEncoder().encode(text);
   const buf = new ArrayBuffer(encoded.byteLength);
   const copy = new Uint8Array(buf);
   copy.set(encoded);
   return copy;
+}
+
+export function buildLogAad(groupId: string, spoolId: string): Uint8Array<ArrayBuffer> {
+  return toUtf8Buffer(`${groupId}:${spoolId}`);
+}
+
+export function buildCanaryAad(groupId: string): Uint8Array<ArrayBuffer> {
+  return toUtf8Buffer(`${groupId}:canary`);
 }
 
 export async function deriveGroupKey(
@@ -74,9 +88,92 @@ export async function deriveGroupKey(
     "raw",
     keyBuf,
     { name: "AES-GCM", length: 256 },
-    false,
+    true,
     ["encrypt", "decrypt"],
   );
+}
+
+export async function exportRawKeyB64(key: CryptoKey): Promise<string> {
+  const raw = await getSubtleCrypto().exportKey("raw", key);
+  return bytesToBase64(new Uint8Array(raw));
+}
+
+export async function importRawKeyB64(keyB64: string): Promise<CryptoKey> {
+  const bytes = base64ToBytes(keyB64);
+  if (bytes.byteLength !== KEY_BYTES) {
+    throw new Error("Lunghezza chiave salvata non valida");
+  }
+  return getSubtleCrypto().importKey(
+    "raw",
+    bytes,
+    { name: "AES-GCM", length: 256 },
+    true,
+    ["encrypt", "decrypt"],
+  );
+}
+
+export async function createKeyCanary(
+  key: CryptoKey,
+  groupId: string,
+): Promise<{ ciphertextB64: string; nonceB64: string }> {
+  const nonceBuf = new ArrayBuffer(NONCE_BYTES);
+  const nonce = new Uint8Array(nonceBuf);
+  globalThis.crypto.getRandomValues(nonce);
+
+  const payload: CanaryPayload = { v: 1, magic: CANARY_MAGIC };
+  const plaintextBuf = toUtf8Buffer(JSON.stringify(payload));
+  const aad = buildCanaryAad(groupId);
+
+  const cipherBuf = await getSubtleCrypto().encrypt(
+    {
+      name: "AES-GCM",
+      iv: nonce,
+      additionalData: aad,
+      tagLength: 128,
+    },
+    key,
+    plaintextBuf,
+  );
+
+  return {
+    ciphertextB64: bytesToBase64(new Uint8Array(cipherBuf)),
+    nonceB64: bytesToBase64(nonce),
+  };
+}
+
+export async function verifyKeyCanary(
+  key: CryptoKey,
+  groupId: string,
+  canaryB64: string,
+  nonceB64: string,
+): Promise<void> {
+  const ciphertext = base64ToBytes(canaryB64);
+  const nonce = base64ToBytes(nonceB64);
+  if (nonce.byteLength !== NONCE_BYTES) {
+    throw new Error("Nonce canary non valido");
+  }
+
+  const aad = buildCanaryAad(groupId);
+  let parsed: CanaryPayload;
+  try {
+    const plaintextBuf = await getSubtleCrypto().decrypt(
+      {
+        name: "AES-GCM",
+        iv: nonce,
+        additionalData: aad,
+        tagLength: 128,
+      },
+      key,
+      ciphertext,
+    );
+    parsed = JSON.parse(new TextDecoder().decode(plaintextBuf)) as CanaryPayload;
+  } catch {
+    throw new Error("Passphrase errata: impossibile sbloccare questo gruppo.");
+  }
+
+  if (parsed.v !== 1 || parsed.magic !== CANARY_MAGIC) {
+    throw new Error("Passphrase errata: verifica canary non riuscita.");
+  }
 }
 
 export async function decryptLogPayload<T = PrintLogPayload>(
@@ -118,10 +215,7 @@ export async function encryptLogPayload(
   const nonce = new Uint8Array(nonceBuf);
   globalThis.crypto.getRandomValues(nonce);
 
-  const encoded = new TextEncoder().encode(JSON.stringify(payload));
-  const plaintextBuf = new ArrayBuffer(encoded.byteLength);
-  new Uint8Array(plaintextBuf).set(encoded);
-
+  const plaintextBuf = toUtf8Buffer(JSON.stringify(payload));
   const aad = buildLogAad(groupId, spoolId);
   const cipherBuf = await getSubtleCrypto().encrypt(
     {

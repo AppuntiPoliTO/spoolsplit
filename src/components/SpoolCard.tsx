@@ -3,49 +3,41 @@ import {
   AlertCircle,
   Archive,
   ArrowUpFromLine,
+  CheckCircle2,
   PackageOpen,
+  Scale,
   SlidersHorizontal,
 } from "lucide-react";
 import type { Spool } from "../types";
 import { animateScaleX } from "../lib/motion";
 import { AnimatedGrams } from "./AnimatedGrams";
 import { SpoolDial } from "./SpoolDial";
+import type { SpoolModalTab } from "./SpoolSetupModal";
 
 interface SpoolCardProps {
   spool: Spool;
   myUserId: string;
   isPrintingSlot?: boolean;
-  onUpdateSlot: (spoolId: string, aceSlot: number | null, lowThreshold: number) => Promise<void>;
+  onOpenModal: (spool: Spool, tab: SpoolModalTab) => void;
+  onQuickConfirmNew: (spool: Spool) => Promise<void>;
   onMountSlot: (spoolId: string, aceSlot: number | null) => Promise<void>;
   onArchive: (spoolId: string, archived: boolean) => Promise<void>;
-  onManualAdjust: (
-    spoolId: string,
-    targetUserId: string,
-    gramsDeduct: number,
-    notes: string,
-  ) => Promise<void>;
 }
 
 export function SpoolCard({
   spool,
   myUserId,
   isPrintingSlot = false,
-  onUpdateSlot,
+  onOpenModal,
+  onQuickConfirmNew,
   onMountSlot,
   onArchive,
-  onManualAdjust,
 }: SpoolCardProps) {
   const myBarRef = useRef<HTMLDivElement>(null);
   const partnerBarRef = useRef<HTMLDivElement>(null);
 
-  const [editing, setEditing] = useState(false);
   const [confirmArchive, setConfirmArchive] = useState(false);
   const [mountTarget, setMountTarget] = useState<string>(String(spool.last_ace_slot ?? 1));
-  const [aceSlot, setAceSlot] = useState<string>(spool.ace_slot ? String(spool.ace_slot) : "");
-  const [threshold, setThreshold] = useState<string>(String(spool.low_threshold_grams));
-  const [adjustGrams, setAdjustGrams] = useState<string>("");
-  const [adjustTarget, setAdjustTarget] = useState<string>(myUserId);
-  const [adjustNotes, setAdjustNotes] = useState<string>("");
   const [busy, setBusy] = useState(false);
 
   const myQuota = spool.quotas.find((q) => q.user_id === myUserId);
@@ -68,6 +60,8 @@ export function SpoolCard({
   const isLow = myQuota ? myQuota.remaining_grams <= spool.low_threshold_grams : false;
   const isNearLow =
     !isLow && myQuota ? myQuota.remaining_grams <= spool.low_threshold_grams * 1.6 : false;
+  const myHasDebt = myQuota ? myQuota.remaining_grams < -0.01 : false;
+  const partnerHasDebt = partnerQuota ? partnerQuota.remaining_grams < -0.01 : false;
 
   useEffect(() => {
     animateScaleX(myBarRef.current, myPct);
@@ -80,42 +74,11 @@ export function SpoolCard({
     return () => clearTimeout(t);
   }, [confirmArchive]);
 
-  const cardBorder = isLow
+  const cardBorder = isLow || myHasDebt || partnerHasDebt
     ? "border-[#F04438]/65"
-    : isNearLow
+    : spool.needs_setup || isNearLow
       ? "border-[#E0A44B]/60"
       : "border-[#2E2A26]";
-
-  const handleSaveSlot = async () => {
-    setBusy(true);
-    try {
-      const slotNum = aceSlot === "" ? null : Number(aceSlot);
-      const thr = Math.max(0, Number(threshold) || 50);
-      await onUpdateSlot(spool.id, slotNum, thr);
-      setEditing(false);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleApplyAdjust = async () => {
-    const val = Number(adjustGrams);
-    if (!Number.isFinite(val) || val === 0) return;
-    setBusy(true);
-    try {
-      await onManualAdjust(
-        spool.id,
-        adjustTarget,
-        val,
-        adjustNotes.trim() || "Rettifica manuale",
-      );
-      setAdjustGrams("");
-      setAdjustNotes("");
-      setEditing(false);
-    } finally {
-      setBusy(false);
-    }
-  };
 
   const handleArchiveClick = async () => {
     if (!confirmArchive) {
@@ -176,15 +139,50 @@ export function SpoolCard({
           )}
           <button
             type="button"
-            onClick={() => setEditing((v) => !v)}
+            onClick={() => onOpenModal(spool, spool.needs_setup ? "calibrate" : "edit")}
             className="tactile-btn p-1.5 rounded-lg bg-[#11100F] hover:bg-[#2A2521] border border-[#2E2A26] text-[#A8A095] hover:text-[#F3EFEA] cursor-pointer"
-            title="Modifica o rettifica grammi"
+            title="Calibra, modifica o rettifica grammi"
             aria-label={`Modifica ${spool.name}`}
           >
             <SlidersHorizontal className="w-3.5 h-3.5" />
           </button>
         </div>
       </div>
+
+      {spool.needs_setup && (
+        <div className="rounded-xl border border-[#E0A44B]/50 bg-[#E0A44B]/10 p-2.5 space-y-2 text-xs">
+          <div className="flex items-center gap-1.5 text-[#F2C374] font-medium">
+            <Scale className="w-3.5 h-3.5 shrink-0" />
+            <span>Da calibrare — Setup iniziale</span>
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={async () => {
+                setBusy(true);
+                try {
+                  await onQuickConfirmNew(spool);
+                } finally {
+                  setBusy(false);
+                }
+              }}
+              className="tactile-btn inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#34D399]/18 hover:bg-[#34D399]/28 border border-[#34D399]/40 text-[#6EE7B7] font-medium disabled:opacity-50 cursor-pointer"
+            >
+              <CheckCircle2 className="w-3 h-3" />
+              È nuova ({spool.initial_total_grams.toFixed(0)}g ·{" "}
+              {(spool.initial_total_grams / 2).toFixed(0)}/{(spool.initial_total_grams / 2).toFixed(0)})
+            </button>
+            <button
+              type="button"
+              onClick={() => onOpenModal(spool, "calibrate")}
+              className="tactile-btn px-2.5 py-1 rounded-lg bg-[#FF5C1B] hover:bg-[#E54D10] text-[#11100F] font-semibold cursor-pointer"
+            >
+              Imposta peso reale / Parziale
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Center: Physical SpoolDial + Split 50/50 Vernier Meters */}
       <div className="flex items-center gap-3.5">
@@ -208,8 +206,8 @@ export function SpoolCard({
                 </span>
                 <span
                   className={`font-mono tabular-nums font-semibold shrink-0 ${
-                    isLow
-                      ? "text-[#FCA5A5]"
+                    myHasDebt || isLow
+                      ? "text-[#F04438]"
                       : isNearLow
                         ? "text-[#F2C374]"
                         : "text-[#F3EFEA]"
@@ -221,6 +219,11 @@ export function SpoolCard({
                   </span>
                 </span>
               </div>
+              {myHasDebt && (
+                <p className="text-[11px] font-mono text-[#F04438] tabular-nums">
+                  Debito quota: {myQuota.remaining_grams.toFixed(1)}g
+                </p>
+              )}
               <div className="h-2 w-full rounded-full bg-[#0C0B0A] overflow-hidden border border-[#2E2A26]">
                 <div
                   ref={myBarRef}
@@ -240,13 +243,22 @@ export function SpoolCard({
             <div className="space-y-1">
               <div className="flex items-center justify-between gap-1 text-xs">
                 <span className="text-[#A8A095] truncate">{partnerQuota.display_name}</span>
-                <span className="font-mono tabular-nums text-[#E6DFD6] shrink-0">
+                <span
+                  className={`font-mono tabular-nums shrink-0 ${
+                    partnerHasDebt ? "text-[#F04438] font-semibold" : "text-[#E6DFD6]"
+                  }`}
+                >
                   <AnimatedGrams value={partnerQuota.remaining_grams} decimals={1} />{" "}
                   <span className="text-[#A8A095]">
                     /{partnerQuota.initial_grams.toFixed(0)}
                   </span>
                 </span>
               </div>
+              {partnerHasDebt && (
+                <p className="text-[11px] font-mono text-[#F04438] tabular-nums">
+                  Debito quota: {partnerQuota.remaining_grams.toFixed(1)}g
+                </p>
+              )}
               <div className="h-2 w-full rounded-full bg-[#0C0B0A] overflow-hidden border border-[#2E2A26]">
                 <div
                   ref={partnerBarRef}
@@ -331,88 +343,6 @@ export function SpoolCard({
           {confirmArchive ? "Conferma?" : "Archivia"}
         </button>
       </div>
-
-      {editing && (
-        <div className="pt-2.5 border-t border-[#2E2A26] space-y-2.5 text-xs">
-          <div className="grid grid-cols-2 gap-2">
-            <label className="space-y-1">
-              <span className="text-[#A8A095] block">Slot ACE Pro</span>
-              <select
-                value={aceSlot}
-                onChange={(e) => setAceSlot(e.target.value)}
-                className="w-full rounded-lg bg-[#0C0B0A] border border-[#2E2A26] px-2.5 py-1.5 text-[#F3EFEA]"
-              >
-                <option value="">In Scaffale</option>
-                <option value="1">Slot 1 (T0)</option>
-                <option value="2">Slot 2 (T1)</option>
-                <option value="3">Slot 3 (T2)</option>
-                <option value="4">Slot 4 (T3)</option>
-              </select>
-            </label>
-            <label className="space-y-1">
-              <span className="text-[#A8A095] block">Soglia avviso (g)</span>
-              <input
-                type="number"
-                min={0}
-                step={5}
-                value={threshold}
-                onChange={(e) => setThreshold(e.target.value)}
-                className="w-full rounded-lg bg-[#0C0B0A] border border-[#2E2A26] px-2.5 py-1.5 font-mono text-[#F3EFEA] tabular-nums"
-              />
-            </label>
-          </div>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={handleSaveSlot}
-            className="tactile-btn w-full py-1.5 rounded-lg bg-[#FF5C1B] hover:bg-[#E54D10] disabled:opacity-50 text-[#11100F] font-semibold cursor-pointer"
-          >
-            Salva slot e soglia
-          </button>
-
-          <div className="pt-2 border-t border-[#2E2A26] space-y-2">
-            <span className="text-[#A8A095] block">
-              Rettifica manuale grammi (es. 15 oppure -10)
-            </span>
-            <div className="grid grid-cols-3 gap-2">
-              <select
-                value={adjustTarget}
-                onChange={(e) => setAdjustTarget(e.target.value)}
-                className="rounded-lg bg-[#0C0B0A] border border-[#2E2A26] px-2 py-1.5 text-[#F3EFEA]"
-              >
-                {spool.quotas.map((q) => (
-                  <option key={q.user_id} value={q.user_id}>
-                    {q.display_name}
-                  </option>
-                ))}
-              </select>
-              <input
-                type="number"
-                step="0.5"
-                placeholder="Grammi"
-                value={adjustGrams}
-                onChange={(e) => setAdjustGrams(e.target.value)}
-                className="rounded-lg bg-[#0C0B0A] border border-[#2E2A26] px-2 py-1.5 font-mono text-[#F3EFEA] tabular-nums"
-              />
-              <input
-                type="text"
-                placeholder="Nota"
-                value={adjustNotes}
-                onChange={(e) => setAdjustNotes(e.target.value)}
-                className="rounded-lg bg-[#0C0B0A] border border-[#2E2A26] px-2 py-1.5 text-[#F3EFEA]"
-              />
-            </div>
-            <button
-              type="button"
-              disabled={busy || !adjustGrams}
-              onClick={handleApplyAdjust}
-              className="tactile-btn w-full py-1.5 rounded-lg bg-[#11100F] hover:bg-[#26221E] border border-[#2E2A26] disabled:opacity-50 text-[#F3EFEA] font-medium cursor-pointer"
-            >
-              Registra rettifica cifrata
-            </button>
-          </div>
-        </div>
-      )}
     </article>
   );
 }

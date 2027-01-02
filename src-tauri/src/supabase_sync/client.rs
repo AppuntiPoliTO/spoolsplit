@@ -1,13 +1,29 @@
-use crate::core::spool_engine::{Spool, SpoolQuota, UserDeduction};
+use crate::core::spool_engine::{QuotaInitSpec, Spool, SpoolQuota, UserDeduction};
 use crate::printer::anycubic_cloud::AceSlotReading;
 use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
+
+pub type SessionUpdatedCallback =
+    Arc<dyn Fn(AuthSession) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+#[derive(Debug)]
+pub struct InvalidRefreshTokenError(pub String);
+
+impl std::fmt::Display for InvalidRefreshTokenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for InvalidRefreshTokenError {}
 
 pub const DEFAULT_SUPABASE_URL: &str = "https://nwkzjbilduehcsnqtvnh.supabase.co";
 pub const DEFAULT_SUPABASE_PUBLISHABLE_KEY: &str =
@@ -28,6 +44,10 @@ pub struct GroupRecord {
     pub name: String,
     pub invite_code: String,
     pub kdf_salt: String,
+    #[serde(default)]
+    pub key_canary: Option<String>,
+    #[serde(default)]
+    pub key_canary_nonce: Option<String>,
     pub created_by: Uuid,
     pub created_at: DateTime<Utc>,
     #[serde(default)]
@@ -151,6 +171,10 @@ struct RawSpoolRow {
     source: String,
     low_threshold_grams: f64,
     archived: bool,
+    #[serde(default)]
+    needs_setup: bool,
+    #[serde(default)]
+    partner_reserved_remaining: Option<f64>,
     updated_at: DateTime<Utc>,
     spool_quotas: Vec<RawQuotaRow>,
 }
@@ -171,6 +195,8 @@ pub struct SupabaseClient {
     base_url: String,
     publishable_key: String,
     session: Arc<RwLock<Option<AuthSession>>>,
+    refresh_lock: Arc<Mutex<()>>,
+    on_session_updated: Arc<RwLock<Option<SessionUpdatedCallback>>>,
 }
 
 impl SupabaseClient {
@@ -196,7 +222,19 @@ impl SupabaseClient {
             base_url,
             publishable_key,
             session: Arc::new(RwLock::new(None)),
+            refresh_lock: Arc::new(Mutex::new(())),
+            on_session_updated: Arc::new(RwLock::new(None)),
         })
+    }
+
+    pub async fn set_session_updated_callback(&self, cb: SessionUpdatedCallback) {
+        *self.on_session_updated.write().await = Some(cb);
+    }
+
+    pub fn set_session_updated_callback_sync(&self, cb: SessionUpdatedCallback) {
+        if let Ok(mut guard) = self.on_session_updated.try_write() {
+            *guard = Some(cb);
+        }
     }
 
     pub async fn set_session(&self, session: Option<AuthSession>) {
@@ -315,6 +353,22 @@ impl SupabaseClient {
     }
 
     pub async fn ensure_valid_jwt(&self) -> Result<AuthSession> {
+        {
+            let current = self
+                .session
+                .read()
+                .await
+                .clone()
+                .ok_or_else(|| anyhow!("Sessione Supabase non autenticata"))?;
+
+            if current.expires_at > Utc::now() + ChronoDuration::seconds(60) {
+                return Ok(current);
+            }
+        }
+
+        // Singleflight refresh lock: prevents concurrent tasks from racing on one-time Supabase refresh tokens
+        let _guard = self.refresh_lock.lock().await;
+
         let current = self
             .session
             .read()
@@ -336,12 +390,17 @@ impl SupabaseClient {
             }))
             .send()
             .await
-            .context("Refresh token Supabase fallito")?;
+            .context("Refresh token Supabase fallito (rete non raggiungibile)")?;
 
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
-            return Err(anyhow!("Refresh sessione scaduto ({status}): {body}"));
+            if matches!(status.as_u16(), 400 | 401 | 403) {
+                return Err(anyhow::Error::new(InvalidRefreshTokenError(format!(
+                    "Refresh sessione scaduto o revocato ({status}): {body}"
+                ))));
+            }
+            return Err(anyhow!("Refresh sessione temporaneamente fallito ({status}): {body}"));
         }
 
         let parsed: SupabaseTokenResponse = resp.json().await?;
@@ -353,6 +412,12 @@ impl SupabaseClient {
             email: parsed.user.email.unwrap_or(current.email),
         };
         self.set_session(Some(refreshed.clone())).await;
+
+        let cb_opt = self.on_session_updated.read().await.clone();
+        if let Some(cb) = cb_opt {
+            cb(refreshed.clone()).await;
+        }
+
         Ok(refreshed)
     }
 
@@ -396,10 +461,33 @@ impl SupabaseClient {
         parse_json_response(resp, "join_group_by_invite").await
     }
 
+    pub async fn set_group_key_canary(
+        &self,
+        group_id: Uuid,
+        canary: &str,
+        nonce: &str,
+    ) -> Result<GroupRecord> {
+        let sess = self.ensure_valid_jwt().await?;
+        let url = format!("{}/rest/v1/rpc/set_group_key_canary", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .headers(self.authed_headers(&sess.access_token)?)
+            .json(&serde_json::json!({
+                "p_group_id": group_id,
+                "p_canary": canary,
+                "p_nonce": nonce,
+            }))
+            .send()
+            .await?;
+
+        parse_json_response(resp, "set_group_key_canary").await
+    }
+
     pub async fn fetch_user_groups(&self) -> Result<Vec<GroupRecord>> {
         let sess = self.ensure_valid_jwt().await?;
         let url = format!(
-            "{}/rest/v1/groups?select=id,name,invite_code,kdf_salt,created_by,created_at,encrypted_anycubic_token,anycubic_token_nonce,anycubic_token_updated_at,selected_printer_id,connected_printer_name,connected_printer_online,ace_slots_snapshot&order=created_at.asc",
+            "{}/rest/v1/groups?select=id,name,invite_code,kdf_salt,key_canary,key_canary_nonce,created_by,created_at,encrypted_anycubic_token,anycubic_token_nonce,anycubic_token_updated_at,selected_printer_id,connected_printer_name,connected_printer_online,ace_slots_snapshot&order=created_at.asc",
             self.base_url
         );
         let resp = self
@@ -593,7 +681,7 @@ impl SupabaseClient {
     ) -> Result<Vec<Spool>> {
         let sess = self.ensure_valid_jwt().await?;
         let url = format!(
-            "{}/rest/v1/spools?group_id=eq.{}&select=id,group_id,name,material,color_hex,initial_total_grams,ace_slot,last_ace_slot,ace_sku,source,low_threshold_grams,archived,updated_at,spool_quotas(id,spool_id,user_id,initial_grams,remaining_grams,updated_at)&order=updated_at.desc",
+            "{}/rest/v1/spools?group_id=eq.{}&select=id,group_id,name,material,color_hex,initial_total_grams,ace_slot,last_ace_slot,ace_sku,source,low_threshold_grams,archived,needs_setup,partner_reserved_remaining,updated_at,spool_quotas(id,spool_id,user_id,initial_grams,remaining_grams,updated_at)&order=updated_at.desc",
             self.base_url, group_id
         );
         let resp = self
@@ -640,6 +728,8 @@ impl SupabaseClient {
                     source: if r.source.is_empty() { "manual".to_string() } else { r.source },
                     low_threshold_grams: r.low_threshold_grams,
                     archived: r.archived,
+                    needs_setup: r.needs_setup,
+                    partner_reserved_remaining: r.partner_reserved_remaining,
                     updated_at: r.updated_at,
                     quotas,
                 }
@@ -659,15 +749,23 @@ impl SupabaseClient {
         initial_total_grams: f64,
         ace_slot: Option<u8>,
         low_threshold_grams: f64,
-        quotas: Vec<(Uuid, f64)>,
+        quotas: &[QuotaInitSpec],
         ace_sku: Option<&str>,
         source: &str,
+        needs_setup: bool,
+        partner_reserved_remaining: f64,
     ) -> Result<Uuid> {
         let sess = self.ensure_valid_jwt().await?;
         let url = format!("{}/rest/v1/rpc/create_spool_with_quotas", self.base_url);
         let quotas_json: Vec<serde_json::Value> = quotas
-            .into_iter()
-            .map(|(uid, g)| serde_json::json!({ "user_id": uid, "initial_grams": g }))
+            .iter()
+            .map(|q| {
+                serde_json::json!({
+                    "user_id": q.user_id,
+                    "initial_grams": q.initial_grams,
+                    "remaining_grams": q.remaining_grams,
+                })
+            })
             .collect();
 
         let resp = self
@@ -685,6 +783,8 @@ impl SupabaseClient {
                 "p_quotas": quotas_json,
                 "p_ace_sku": ace_sku,
                 "p_source": source,
+                "p_needs_setup": needs_setup,
+                "p_partner_reserved_remaining": partner_reserved_remaining,
             }))
             .send()
             .await?;
@@ -692,10 +792,95 @@ impl SupabaseClient {
         parse_json_response(resp, "create_spool_with_quotas").await
     }
 
-    pub async fn update_spool_slot_and_threshold(
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_spool_details(
         &self,
         spool_id: Uuid,
-        ace_slot: Option<u8>,
+        name: &str,
+        material: &str,
+        color_hex: &str,
+        initial_total_grams: f64,
+        low_threshold_grams: f64,
+        needs_setup: bool,
+    ) -> Result<()> {
+        let sess = self.ensure_valid_jwt().await?;
+        let url = format!("{}/rest/v1/rpc/update_spool_details", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .headers(self.authed_headers(&sess.access_token)?)
+            .json(&serde_json::json!({
+                "p_spool_id": spool_id,
+                "p_name": name,
+                "p_material": material,
+                "p_color_hex": color_hex,
+                "p_initial_total_grams": initial_total_grams,
+                "p_low_threshold_grams": low_threshold_grams,
+                "p_needs_setup": needs_setup,
+            }))
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("update_spool_details fallita ({status}): {body}"));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn calibrate_spool_quotas(
+        &self,
+        spool_id: Uuid,
+        new_quotas: &[QuotaInitSpec],
+        partner_reserved_remaining: f64,
+        needs_setup: bool,
+        log_id: Option<Uuid>,
+        encrypted_payload: Option<&str>,
+        nonce: Option<&str>,
+    ) -> Result<()> {
+        let sess = self.ensure_valid_jwt().await?;
+        let url = format!("{}/rest/v1/rpc/calibrate_spool_quotas", self.base_url);
+        let quotas_json: Vec<serde_json::Value> = new_quotas
+            .iter()
+            .map(|q| {
+                serde_json::json!({
+                    "user_id": q.user_id,
+                    "initial_grams": q.initial_grams,
+                    "remaining_grams": q.remaining_grams,
+                })
+            })
+            .collect();
+        let resp = self
+            .http
+            .post(&url)
+            .headers(self.authed_headers(&sess.access_token)?)
+            .json(&serde_json::json!({
+                "p_spool_id": spool_id,
+                "p_new_quotas": quotas_json,
+                "p_partner_reserved_remaining": partner_reserved_remaining,
+                "p_needs_setup": needs_setup,
+                "p_log_id": log_id,
+                "p_encrypted_payload": encrypted_payload,
+                "p_nonce": nonce,
+            }))
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("calibrate_spool_quotas fallita ({status}): {body}"));
+        }
+        Ok(())
+    }
+
+    /// Updates threshold and archived flags only; ACE slot changes MUST use `move_spool_slot` RPC
+    /// so occupied slots are cleanly vacated without duplicate-slot collisions.
+    pub async fn update_spool_threshold_and_archived(
+        &self,
+        spool_id: Uuid,
         low_threshold_grams: f64,
         archived: bool,
     ) -> Result<()> {
@@ -709,7 +894,6 @@ impl SupabaseClient {
             .patch(&url)
             .headers(headers)
             .json(&serde_json::json!({
-                "ace_slot": ace_slot,
                 "low_threshold_grams": low_threshold_grams,
                 "archived": archived,
                 "updated_at": Utc::now(),
@@ -797,5 +981,211 @@ mod tests {
             .to_str()
             .unwrap()
             .starts_with("Bearer eyJ"));
+    }
+
+    #[tokio::test]
+    async fn singleflight_refresh_executes_once_and_persists_rotated_token() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hit_count = Arc::new(AtomicUsize::new(0));
+        let hit_clone = hit_count.clone();
+        let user_id = Uuid::new_v4();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let hc = hit_clone.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = socket.read(&mut buf).await;
+                    let n = hc.fetch_add(1, Ordering::SeqCst) + 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                    let body = serde_json::json!({
+                        "access_token": format!("eyJ_fresh_{n}"),
+                        "refresh_token": format!("rotated_refresh_{n}"),
+                        "expires_in": 3600,
+                        "user": { "id": user_id, "email": "test@example.com" }
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = SupabaseClient::new(Some(format!("http://{addr}")), None).unwrap();
+        let persisted = Arc::new(RwLock::new(Vec::<String>::new()));
+        let persisted_clone = persisted.clone();
+        client
+            .set_session_updated_callback(Arc::new(move |sess| {
+                let p = persisted_clone.clone();
+                Box::pin(async move {
+                    p.write().await.push(sess.refresh_token);
+                })
+            }))
+            .await;
+
+        client
+            .set_session(Some(AuthSession {
+                access_token: "stale_access".to_string(),
+                refresh_token: "initial_refresh".to_string(),
+                expires_at: Utc::now() - ChronoDuration::seconds(300),
+                user_id,
+                email: "test@example.com".to_string(),
+            }))
+            .await;
+
+        let mut handles = Vec::new();
+        for _ in 0..5 {
+            let c = client.clone();
+            handles.push(tokio::spawn(async move { c.ensure_valid_jwt().await }));
+        }
+        for h in handles {
+            let res = h.await.unwrap().unwrap();
+            assert_eq!(res.refresh_token, "rotated_refresh_1");
+        }
+
+        assert_eq!(hit_count.load(Ordering::SeqCst), 1);
+        assert_eq!(*persisted.read().await, vec!["rotated_refresh_1".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn invalid_refresh_token_400_returns_typed_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = socket.read(&mut buf).await;
+                let body = r#"{"error":"invalid_grant","error_description":"Invalid Refresh Token: Already Used"}"#;
+                let resp = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = SupabaseClient::new(Some(format!("http://{addr}")), None).unwrap();
+        client
+            .set_session(Some(AuthSession {
+                access_token: "stale".to_string(),
+                refresh_token: "revoked".to_string(),
+                expires_at: Utc::now() - ChronoDuration::seconds(300),
+                user_id: Uuid::new_v4(),
+                email: "test@example.com".to_string(),
+            }))
+            .await;
+
+        let err = client.ensure_valid_jwt().await.unwrap_err();
+        assert!(err.downcast_ref::<InvalidRefreshTokenError>().is_some());
+    }
+
+    #[tokio::test]
+    async fn safe_slot_move_uses_rpc_and_threshold_patch_never_touches_ace_slot() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(RwLock::new(Vec::<String>::new()));
+        let req_clone = requests.clone();
+
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut socket, _)) = listener.accept().await {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                    req_clone.write().await.push(raw);
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let client = SupabaseClient::new(Some(format!("http://{addr}")), None).unwrap();
+        client
+            .set_session(Some(AuthSession {
+                access_token: "eyJhbGciOiJIUzI1NiJ9.valid.sig".to_string(),
+                refresh_token: "ref".to_string(),
+                expires_at: Utc::now() + ChronoDuration::hours(1),
+                user_id: Uuid::new_v4(),
+                email: "marco@example.com".to_string(),
+            }))
+            .await;
+
+        let spool_id = Uuid::new_v4();
+        client.move_spool_slot(spool_id, Some(2)).await.unwrap();
+        client
+            .update_spool_threshold_and_archived(spool_id, 75.0, false)
+            .await
+            .unwrap();
+
+        let recorded = requests.read().await.clone();
+        assert_eq!(recorded.len(), 2);
+        assert!(recorded[0].contains("POST /rest/v1/rpc/move_spool_slot"));
+        assert!(recorded[0].contains("\"p_new_ace_slot\":2"));
+        assert!(recorded[1].contains("PATCH /rest/v1/spools"));
+        assert!(!recorded[1].contains("ace_slot"));
+    }
+
+    #[test]
+    fn raw_spool_row_deserializes_null_and_zero_partner_reserved_remaining() {
+        let json = serde_json::json!([
+            {
+                "id": Uuid::new_v4(),
+                "group_id": Uuid::new_v4(),
+                "name": "Legacy Spool",
+                "material": "PLA",
+                "color_hex": "#FF5C1B",
+                "initial_total_grams": 1000.0,
+                "ace_slot": 1,
+                "last_ace_slot": 1,
+                "ace_sku": null,
+                "source": "manual",
+                "low_threshold_grams": 50.0,
+                "archived": false,
+                "needs_setup": false,
+                "partner_reserved_remaining": null,
+                "updated_at": Utc::now(),
+                "spool_quotas": []
+            },
+            {
+                "id": Uuid::new_v4(),
+                "group_id": Uuid::new_v4(),
+                "name": "Zero Partner Spool",
+                "material": "PETG",
+                "color_hex": "#5BC0EB",
+                "initial_total_grams": 1000.0,
+                "ace_slot": null,
+                "last_ace_slot": null,
+                "ace_sku": null,
+                "source": "manual",
+                "low_threshold_grams": 50.0,
+                "archived": false,
+                "needs_setup": false,
+                "partner_reserved_remaining": 0.0,
+                "updated_at": Utc::now(),
+                "spool_quotas": []
+            }
+        ]);
+        let rows: Vec<RawSpoolRow> = serde_json::from_value(json).unwrap();
+        assert_eq!(rows[0].partner_reserved_remaining, None);
+        assert_eq!(rows[1].partner_reserved_remaining, Some(0.0));
     }
 }

@@ -8,6 +8,7 @@ import type {
   PrePrintWarning,
   PrintAssignment,
   PrinterTelemetry,
+  SplitAllocationMode,
 } from "../types";
 
 export const api = {
@@ -18,20 +19,34 @@ export const api = {
     invoke<BootstrapSnapshot | null>("auth_sign_up", { email, password }),
   authSignOut: () => invoke<BootstrapSnapshot>("auth_sign_out"),
 
-  createGroup: (groupName: string, displayName: string, passphrase: string) =>
+  createGroup: (
+    groupName: string,
+    displayName: string,
+    passphrase: string,
+    rememberKey?: boolean,
+  ) =>
     invoke<BootstrapSnapshot>("create_group", {
       groupName,
       displayName,
       passphrase,
+      rememberKey,
     }),
-  joinGroup: (inviteCode: string, displayName: string, passphrase: string) =>
+  joinGroup: (
+    inviteCode: string,
+    displayName: string,
+    passphrase: string,
+    rememberKey?: boolean,
+  ) =>
     invoke<BootstrapSnapshot>("join_group", {
       inviteCode,
       displayName,
       passphrase,
+      rememberKey,
     }),
-  unlockGroup: (groupId: string, passphrase: string) =>
-    invoke<BootstrapSnapshot>("unlock_group", { groupId, passphrase }),
+  unlockGroup: (groupId: string, passphrase: string, rememberKey?: boolean) =>
+    invoke<BootstrapSnapshot>("unlock_group", { groupId, passphrase, rememberKey }),
+  lockGroup: () => invoke<BootstrapSnapshot>("lock_group"),
+  switchGroup: (groupId: string) => invoke<BootstrapSnapshot>("switch_group", { groupId }),
 
   syncNow: () => invoke<BootstrapSnapshot>("sync_now"),
 
@@ -43,6 +58,9 @@ export const api = {
     aceSlot: number | null;
     lowThresholdGrams: number;
     myInitialGrams: number | null;
+    actualRemainingGrams?: number | null;
+    splitMode?: SplitAllocationMode | null;
+    needsSetup?: boolean | null;
   }) => invoke<BootstrapSnapshot>("create_spool", args),
 
   updateSpool: (args: {
@@ -51,6 +69,29 @@ export const api = {
     lowThresholdGrams: number;
     archived: boolean;
   }) => invoke<BootstrapSnapshot>("update_spool", args),
+
+  updateSpoolDetails: (args: {
+    spoolId: string;
+    name: string;
+    material: string;
+    colorHex: string;
+    initialTotalGrams: number;
+    aceSlot: number | null;
+    lowThresholdGrams: number;
+    needsSetup?: boolean | null;
+  }) => invoke<BootstrapSnapshot>("update_spool_details", args),
+
+  calibrateSpool: (args: {
+    spoolId: string;
+    nominalTotalGrams: number;
+    actualRemainingGrams: number;
+    splitMode: SplitAllocationMode;
+    customMyRemaining: number | null;
+    notes: string | null;
+  }) => invoke<BootstrapSnapshot>("calibrate_spool", args),
+
+  settleFriendBalance: (spoolId?: string | null) =>
+    invoke<BootstrapSnapshot>("settle_friend_balance", { spoolId: spoolId ?? null }),
 
   adjustSpoolManual: (args: {
     spoolId: string;
@@ -75,9 +116,14 @@ export const api = {
     invoke<BootstrapSnapshot>("archive_spool", { spoolId, archived }),
   loadGcodeFile: (path: string) =>
     invoke<BootstrapSnapshot>("load_gcode_file", { path }),
+  loadGcodeContent: (filename: string, content: string) =>
+    invoke<BootstrapSnapshot>("load_gcode_content", { filename, content }),
+  clearGcodeMap: () => invoke<BootstrapSnapshot>("clear_gcode_map"),
 
   saveSettings: (newSettings: AppSettings) =>
     invoke<BootstrapSnapshot>("save_settings", { newSettings }),
+  setAutostartEnabled: (enabled: boolean) =>
+    invoke<BootstrapSnapshot>("set_autostart_enabled", { enabled }),
   detectSlicerPath: () => invoke<string | null>("detect_slicer_path"),
   launchSlicerNow: () => invoke<void>("launch_slicer_now"),
   testKobraHandshake: () => invoke<string>("test_kobra_handshake"),

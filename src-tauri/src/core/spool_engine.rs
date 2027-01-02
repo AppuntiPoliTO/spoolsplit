@@ -66,8 +66,44 @@ pub struct Spool {
     pub source: String,
     pub low_threshold_grams: f64,
     pub archived: bool,
+    #[serde(default)]
+    pub needs_setup: bool,
+    #[serde(default)]
+    pub partner_reserved_remaining: Option<f64>,
     pub updated_at: DateTime<Utc>,
     pub quotas: Vec<SpoolQuota>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct QuotaInitSpec {
+    pub user_id: Uuid,
+    pub initial_grams: f64,
+    pub remaining_grams: f64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SplitAllocationMode {
+    Split5050,
+    AllMine,
+    AllPartner,
+    Custom,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FriendSpoolDebt {
+    pub spool_id: Uuid,
+    pub spool_name: String,
+    pub debtor_user_id: Uuid,
+    pub creditor_user_id: Uuid,
+    pub amount_grams: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct FriendBalanceSummary {
+    /// Positive => partner owes me; Negative => I owe partner.
+    pub net_grams_owed_to_me: f64,
+    pub per_spool_debts: Vec<FriendSpoolDebt>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,6 +208,119 @@ pub fn default_split_quotas(
             vec![(user_a, half)]
         }
     }
+}
+
+/// Builds quota specifications for partial / scale / custom spool setup,
+/// returning `(quotas, partner_reserved_remaining)` so late-joining friends
+/// receive the exact reserved remaining filament instead of a full half.
+pub fn build_partial_split_quotas(
+    nominal_total: f64,
+    actual_remaining: f64,
+    split_mode: SplitAllocationMode,
+    custom_my_remaining: Option<f64>,
+    my_user_id: Uuid,
+    partner_user_id: Option<Uuid>,
+) -> (Vec<QuotaInitSpec>, f64) {
+    let nominal = round2(nominal_total.max(1.0));
+    let remaining = round2(actual_remaining.max(0.0));
+
+    let (my_rem, partner_rem, my_init, partner_init) = match split_mode {
+        SplitAllocationMode::Split5050 => {
+            let half_rem = round2(remaining / 2.0);
+            let rest_rem = round2((remaining - half_rem).max(0.0));
+            let half_init = round2(nominal / 2.0);
+            let rest_init = round2((nominal - half_init).max(0.0));
+            (half_rem, rest_rem, half_init, rest_init)
+        }
+        SplitAllocationMode::AllMine => (remaining, 0.0, nominal, 0.0),
+        SplitAllocationMode::AllPartner => (0.0, remaining, 0.0, nominal),
+        SplitAllocationMode::Custom => {
+            let mine = round2(custom_my_remaining.unwrap_or(remaining / 2.0).clamp(0.0, remaining));
+            let partner = round2((remaining - mine).max(0.0));
+            let (m_init, p_init) = if remaining > 0.001 {
+                let m = round2((nominal * (mine / remaining)).clamp(0.0, nominal));
+                let p = round2((nominal - m).max(0.0));
+                (m, p)
+            } else {
+                (round2(nominal / 2.0), round2(nominal - round2(nominal / 2.0)))
+            };
+            (mine, partner, m_init, p_init)
+        }
+    };
+
+    match partner_user_id {
+        Some(partner_id) => (
+            vec![
+                QuotaInitSpec {
+                    user_id: my_user_id,
+                    initial_grams: my_init,
+                    remaining_grams: my_rem,
+                },
+                QuotaInitSpec {
+                    user_id: partner_id,
+                    initial_grams: partner_init,
+                    remaining_grams: partner_rem,
+                },
+            ],
+            0.0,
+        ),
+        None => (
+            vec![QuotaInitSpec {
+                user_id: my_user_id,
+                initial_grams: my_init,
+                remaining_grams: my_rem,
+            }],
+            partner_rem,
+        ),
+    }
+}
+
+/// Computes overage debts across active spools when one user's quota drops below 0g into the partner's filament.
+pub fn compute_friend_balance(
+    spools: &[Spool],
+    my_user_id: Uuid,
+    partner_user_id: Option<Uuid>,
+) -> FriendBalanceSummary {
+    let mut summary = FriendBalanceSummary::default();
+    let Some(partner_id) = partner_user_id else {
+        return summary;
+    };
+
+    for spool in spools.iter().filter(|s| !s.archived) {
+        let my_rem = spool
+            .quota_for_user(my_user_id)
+            .map(|q| q.remaining_grams)
+            .unwrap_or(0.0);
+        let partner_rem = spool
+            .quota_for_user(partner_id)
+            .map(|q| q.remaining_grams)
+            .unwrap_or(0.0);
+
+        if my_rem < -0.01 {
+            let debt = round2(-my_rem);
+            summary.net_grams_owed_to_me = round2(summary.net_grams_owed_to_me - debt);
+            summary.per_spool_debts.push(FriendSpoolDebt {
+                spool_id: spool.id,
+                spool_name: spool.name.clone(),
+                debtor_user_id: my_user_id,
+                creditor_user_id: partner_id,
+                amount_grams: debt,
+            });
+        }
+        if partner_rem < -0.01 {
+            let debt = round2(-partner_rem);
+            summary.net_grams_owed_to_me = round2(summary.net_grams_owed_to_me + debt);
+            summary.per_spool_debts.push(FriendSpoolDebt {
+                spool_id: spool.id,
+                spool_name: spool.name.clone(),
+                debtor_user_id: partner_id,
+                creditor_user_id: my_user_id,
+                amount_grams: debt,
+            });
+        }
+    }
+
+    summary
 }
 
 /// Checks whether a newly intercepted G-code will exceed the assigned user's quota on any ACE Pro slot.
@@ -561,6 +710,8 @@ mod tests {
             source: "manual".to_string(),
             low_threshold_grams: 50.0,
             archived: false,
+            needs_setup: false,
+            partner_reserved_remaining: Some(0.0),
             updated_at: Utc::now(),
             quotas: vec![
                 SpoolQuota {
@@ -751,5 +902,69 @@ mod tests {
                 slot_index: 3
             }]
         );
+    }
+
+    #[test]
+    fn partial_split_handles_zero_grams_and_late_joiner_reservation() {
+        let me = Uuid::new_v4();
+        let partner = Uuid::new_v4();
+
+        // 0g for me (100% Partner) on 620g remaining of 1000g nominal, with partner already present
+        let (q_all_partner, reserved_present) = build_partial_split_quotas(
+            1000.0,
+            620.0,
+            SplitAllocationMode::AllPartner,
+            None,
+            me,
+            Some(partner),
+        );
+        assert_eq!(reserved_present, 0.0);
+        assert_eq!(q_all_partner[0].remaining_grams, 0.0);
+        assert_eq!(q_all_partner[1].remaining_grams, 620.0);
+
+        // Partial 50/50 before partner joins -> reserves 310g for late joiner
+        let (q_solo_5050, reserved_solo) = build_partial_split_quotas(
+            1000.0,
+            620.0,
+            SplitAllocationMode::Split5050,
+            None,
+            me,
+            None,
+        );
+        assert_eq!(q_solo_5050.len(), 1);
+        assert_eq!(q_solo_5050[0].initial_grams, 500.0);
+        assert_eq!(q_solo_5050[0].remaining_grams, 310.0);
+        assert_eq!(reserved_solo, 310.0);
+
+        // 100% Mine before partner joins -> reserves 0g and allocates full 1000g nominal to me so late joiner gets 0g
+        let (q_solo_mine, reserved_mine) = build_partial_split_quotas(
+            1000.0,
+            620.0,
+            SplitAllocationMode::AllMine,
+            None,
+            me,
+            None,
+        );
+        assert_eq!(q_solo_mine[0].initial_grams, 1000.0);
+        assert_eq!(q_solo_mine[0].remaining_grams, 620.0);
+        assert_eq!(reserved_mine, 0.0);
+    }
+
+    #[test]
+    fn compute_friend_balance_tracks_negative_overage_debts() {
+        let me = Uuid::new_v4();
+        let partner = Uuid::new_v4();
+        let s1 = sample_spool(me, partner, -24.5, 480.0, 1);
+        let s2 = sample_spool(me, partner, 300.0, -10.0, 2);
+        let mut archived = sample_spool(me, partner, -99.0, 500.0, 3);
+        archived.archived = true;
+
+        let balance = compute_friend_balance(&[s1.clone(), s2.clone(), archived], me, Some(partner));
+        assert_eq!(balance.net_grams_owed_to_me, -14.5);
+        assert_eq!(balance.per_spool_debts.len(), 2);
+        assert_eq!(balance.per_spool_debts[0].debtor_user_id, me);
+        assert_eq!(balance.per_spool_debts[0].amount_grams, 24.5);
+        assert_eq!(balance.per_spool_debts[1].debtor_user_id, partner);
+        assert_eq!(balance.per_spool_debts[1].amount_grams, 10.0);
     }
 }

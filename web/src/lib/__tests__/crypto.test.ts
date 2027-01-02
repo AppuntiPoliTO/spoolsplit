@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { decryptLogPayload, deriveGroupKey, encryptLogPayload } from "../crypto";
+import {
+  createKeyCanary,
+  decryptLogPayload,
+  deriveGroupKey,
+  encryptLogPayload,
+  exportRawKeyB64,
+  importRawKeyB64,
+  verifyKeyCanary,
+} from "../crypto";
 import type { PrintLogPayload } from "../../types";
 
 describe("SpoolSplit Rust <-> Web Crypto Cross-Compatibility", () => {
@@ -72,5 +80,40 @@ describe("SpoolSplit Rust <-> Web Crypto Cross-Compatibility", () => {
     const { ciphertextB64, nonceB64 } = await encryptLogPayload(key, sample, GROUP_ID, SPOOL_ID);
     const out = await decryptLogPayload(key, ciphertextB64, nonceB64, GROUP_ID, SPOOL_ID);
     expect(out).toEqual(sample);
+  });
+
+  it("verifies group key canary and rejects wrong passphrase or wrong group", async () => {
+    const rightKey = await deriveGroupKey(PASSPHRASE, SALT_B64);
+    const wrongKey = await deriveGroupKey("sbagliata", SALT_B64);
+
+    const canary = await createKeyCanary(rightKey, GROUP_ID);
+    await expect(
+      verifyKeyCanary(rightKey, GROUP_ID, canary.ciphertextB64, canary.nonceB64),
+    ).resolves.toBeUndefined();
+
+    await expect(
+      verifyKeyCanary(wrongKey, GROUP_ID, canary.ciphertextB64, canary.nonceB64),
+    ).rejects.toThrow();
+
+    await expect(
+      verifyKeyCanary(
+        rightKey,
+        "99999999-9999-4999-8999-999999999999",
+        canary.ciphertextB64,
+        canary.nonceB64,
+      ),
+    ).rejects.toThrow();
+  });
+
+  it("exports and reimports raw group key for localStorage persistence", async () => {
+    const key = await deriveGroupKey(PASSPHRASE, SALT_B64);
+    const b64 = await exportRawKeyB64(key);
+    expect(b64.length).toBe(44);
+
+    const restored = await importRawKeyB64(b64);
+    const canary = await createKeyCanary(key, GROUP_ID);
+    await expect(
+      verifyKeyCanary(restored, GROUP_ID, canary.ciphertextB64, canary.nonceB64),
+    ).resolves.toBeUndefined();
   });
 });

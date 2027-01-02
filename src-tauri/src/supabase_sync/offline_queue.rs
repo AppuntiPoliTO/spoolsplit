@@ -1,4 +1,4 @@
-use super::client::{EncryptedLogRow, RecordUsageRpcPayload};
+use super::client::{EncryptedLogRow, GroupMemberRecord, GroupRecord, RecordUsageRpcPayload};
 use crate::core::spool_engine::Spool;
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -35,6 +35,16 @@ impl OfflineQueue {
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
+            CREATE TABLE IF NOT EXISTS cached_groups (
+                user_id TEXT PRIMARY KEY,
+                json_data TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS cached_group_members (
+                group_id TEXT PRIMARY KEY,
+                json_data TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS cached_spools (
                 group_id TEXT PRIMARY KEY,
                 json_data TEXT NOT NULL,
@@ -139,6 +149,59 @@ impl OfflineQueue {
         Ok(())
     }
 
+    pub fn save_cached_groups(&self, user_id: Uuid, groups: &[GroupRecord]) -> Result<()> {
+        let json = serde_json::to_string(groups)?;
+        let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
+        conn.execute(
+            "INSERT INTO cached_groups (user_id, json_data, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(user_id) DO UPDATE SET json_data = excluded.json_data, updated_at = excluded.updated_at",
+            params![user_id.to_string(), json, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_cached_groups(&self, user_id: Uuid) -> Result<Vec<GroupRecord>> {
+        let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
+        let mut stmt = conn.prepare("SELECT json_data FROM cached_groups WHERE user_id = ?1")?;
+        let mut rows = stmt.query(params![user_id.to_string()])?;
+        if let Some(row) = rows.next()? {
+            let json: String = row.get(0)?;
+            Ok(serde_json::from_str(&json)?)
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    pub fn save_cached_group_members(
+        &self,
+        group_id: Uuid,
+        members: &[GroupMemberRecord],
+    ) -> Result<()> {
+        let json = serde_json::to_string(members)?;
+        let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
+        conn.execute(
+            "INSERT INTO cached_group_members (group_id, json_data, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(group_id) DO UPDATE SET json_data = excluded.json_data, updated_at = excluded.updated_at",
+            params![group_id.to_string(), json, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_cached_group_members(&self, group_id: Uuid) -> Result<Vec<GroupMemberRecord>> {
+        let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
+        let mut stmt =
+            conn.prepare("SELECT json_data FROM cached_group_members WHERE group_id = ?1")?;
+        let mut rows = stmt.query(params![group_id.to_string()])?;
+        if let Some(row) = rows.next()? {
+            let json: String = row.get(0)?;
+            Ok(serde_json::from_str(&json)?)
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
     pub fn save_cached_spools(&self, group_id: Uuid, spools: &[Spool]) -> Result<()> {
         let json = serde_json::to_string(spools)?;
         let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
@@ -228,6 +291,53 @@ mod tests {
 
         queue.mark_synced(log_id).unwrap();
         assert_eq!(queue.pending_count().unwrap(), 0);
+        let _ = std::fs::remove_file(tmp);
+    }
+
+    #[test]
+    fn offline_cache_persists_groups_and_members_across_restart() {
+        let tmp = std::env::temp_dir().join(format!("spoolsplit_groups_{}.db", Uuid::new_v4()));
+        let user_id = Uuid::new_v4();
+        let group_id = Uuid::new_v4();
+
+        {
+            let queue = OfflineQueue::open_at(&tmp).unwrap();
+            let group = GroupRecord {
+                id: group_id,
+                name: "Kobra 3 Casa".to_string(),
+                invite_code: "ABCD1234".to_string(),
+                kdf_salt: "c3Bvb2xzcGxpdHNhbHQxNg==".to_string(),
+                key_canary: Some("canary_ct".to_string()),
+                key_canary_nonce: Some("canary_iv".to_string()),
+                created_by: user_id,
+                created_at: Utc::now(),
+                encrypted_anycubic_token: None,
+                anycubic_token_nonce: None,
+                anycubic_token_updated_at: None,
+                selected_printer_id: None,
+                connected_printer_name: Some("Kobra 3".to_string()),
+                connected_printer_online: true,
+                ace_slots_snapshot: vec![],
+            };
+            let members = vec![GroupMemberRecord {
+                group_id,
+                user_id,
+                display_name: "Marco".to_string(),
+                role: "owner".to_string(),
+                joined_at: Utc::now(),
+            }];
+            queue.save_cached_groups(user_id, &[group]).unwrap();
+            queue.save_cached_group_members(group_id, &members).unwrap();
+        }
+
+        let reopened = OfflineQueue::open_at(&tmp).unwrap();
+        let groups = reopened.load_cached_groups(user_id).unwrap();
+        let members = reopened.load_cached_group_members(group_id).unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].id, group_id);
+        assert_eq!(groups[0].key_canary.as_deref(), Some("canary_ct"));
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].display_name, "Marco");
         let _ = std::fs::remove_file(tmp);
     }
 }

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, CloudOff, Disc, History, Settings } from "lucide-react";
 import type { BootstrapSnapshot } from "./types";
 import { api, subscribeEvents } from "./lib/tauri";
@@ -14,6 +14,7 @@ export function App() {
   const [snapshot, setSnapshot] = useState<BootstrapSnapshot | null>(null);
   const [tab, setTab] = useState<Tab>("spools");
   const [toast, setToast] = useState<string | null>(null);
+  const lastFocusSyncRef = useRef(0);
 
   useEffect(() => {
     api.getBootstrapState().then(setSnapshot).catch(console.error);
@@ -38,6 +39,20 @@ export function App() {
       unlisteners.forEach((fn) => fn());
     };
   }, []);
+
+  useEffect(() => {
+    const handleFocus = () => {
+      if (!snapshot?.session_user_id || !snapshot?.active_group || !snapshot?.is_unlocked) {
+        return;
+      }
+      const now = Date.now();
+      if (now - lastFocusSyncRef.current < 5000) return;
+      lastFocusSyncRef.current = now;
+      api.syncNow().then(setSnapshot).catch(() => {});
+    };
+    window.addEventListener("focus", handleFocus);
+    return () => window.removeEventListener("focus", handleFocus);
+  }, [snapshot?.session_user_id, snapshot?.active_group?.id, snapshot?.is_unlocked]);
 
   if (!snapshot) {
     return (

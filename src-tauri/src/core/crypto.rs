@@ -7,11 +7,36 @@ use argon2::{Algorithm, Argon2, Params, Version};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use rand::RngCore;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::path::PathBuf;
+use tracing::error;
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const KEYRING_SERVICE: &str = "SpoolSplit";
 const KEYRING_SESSION_USER: &str = "supabase_session_v1";
 const KEYRING_ANYCUBIC_TOKEN_USER: &str = "anycubic_token_v1";
+const KEYRING_ANYCUBIC_OVERFLOW_KEY_USER: &str = "anycubic_token_key_v1";
+const OVERFLOW_MARKER: &str = "__SPOOLSPLIT_OVERFLOW_V1__";
+/// Safe margin below Windows CredWriteW 2560-byte UTF-16LE limit (1280 UTF-16 code units).
+const CRED_MAX_UTF16_BYTES: usize = 2400;
+const CANARY_MAGIC: &str = "spoolsplit_canary";
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SavedSessionCompact {
+    pub refresh_token: String,
+    pub user_id: Uuid,
+    pub email: String,
+}
+
+impl std::fmt::Debug for SavedSessionCompact {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SavedSessionCompact")
+            .field("refresh_token", &"[REDACTED]")
+            .field("user_id", &self.user_id)
+            .field("email", &self.email)
+            .finish()
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AnycubicTokenSecret {
@@ -36,6 +61,12 @@ impl std::fmt::Debug for AnycubicTokenSecret {
 pub struct EncryptedBlob {
     pub ciphertext_b64: String,
     pub nonce_b64: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct CanaryPayload {
+    v: u8,
+    magic: String,
 }
 
 #[derive(Clone)]
@@ -82,6 +113,58 @@ impl GroupCipher {
             .map_err(|e| anyhow!("Errore derivazione chiave Argon2id: {e}"))?;
 
         Ok(Self { key })
+    }
+
+    /// Reconstructs a `GroupCipher` directly from a 32-byte Base64-encoded key.
+    pub fn from_key_b64(key_b64: &str) -> Result<Self> {
+        let decoded = Zeroizing::new(
+            B64.decode(key_b64.trim())
+                .context("Chiave gruppo salvata non valida (Base64)")?,
+        );
+        if decoded.len() != 32 {
+            return Err(anyhow!("Lunghezza chiave gruppo non valida"));
+        }
+        let mut key = Zeroizing::new([0u8; 32]);
+        key.copy_from_slice(&decoded);
+        Ok(Self { key })
+    }
+
+    /// Exports the raw 32-byte key as Base64 (44 chars) for safe OS Credential Manager storage.
+    pub fn export_key_b64(&self) -> String {
+        B64.encode(*self.key)
+    }
+
+    /// Creates an encrypted canary payload bound to `group_id` so wrong passphrases are rejected immediately.
+    pub fn create_canary(&self, group_id: Uuid) -> Result<EncryptedBlob> {
+        let aad = format!("{group_id}:canary");
+        let payload = CanaryPayload {
+            v: 1,
+            magic: CANARY_MAGIC.to_string(),
+        };
+        self.encrypt_json(&payload, aad.as_bytes())
+    }
+
+    /// Verifies an encrypted group canary against the derived key.
+    pub fn verify_canary(
+        &self,
+        group_id: Uuid,
+        canary_b64: &str,
+        nonce_b64: &str,
+    ) -> Result<()> {
+        let aad = format!("{group_id}:canary");
+        let blob = EncryptedBlob {
+            ciphertext_b64: canary_b64.to_string(),
+            nonce_b64: nonce_b64.to_string(),
+        };
+        let parsed: CanaryPayload = self
+            .decrypt_json(&blob, aad.as_bytes())
+            .map_err(|_| anyhow!("Passphrase errata: impossibile sbloccare questo gruppo."))?;
+        if parsed.v != 1 || parsed.magic != CANARY_MAGIC {
+            return Err(anyhow!(
+                "Passphrase errata: verifica canary non riuscita."
+            ));
+        }
+        Ok(())
     }
 
     /// Encrypts any JSON-serializable payload with AES-256-GCM and a fresh random 96-bit nonce.
@@ -159,26 +242,67 @@ impl GroupCipher {
     }
 }
 
-/// Safe storage of Supabase session JSON inside Windows Credential Manager.
+fn utf16le_byte_len(s: &str) -> usize {
+    s.encode_utf16().count() * 2
+}
+
+fn compact_anycubic_secret(secret: &AnycubicTokenSecret) -> AnycubicTokenSecret {
+    let mut out = secret.clone();
+    if out.xx_token.as_deref() == Some(out.raw_input_token.as_str()) {
+        out.xx_token = None;
+    }
+    out
+}
+
+fn anycubic_overflow_path() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("SpoolSplit")
+        .join("anycubic_token.enc")
+}
+
+fn group_key_account(user_id: Uuid, group_id: Uuid) -> String {
+    format!("group_key_v1:{user_id}:{group_id}")
+}
+
+/// Safe storage of compact Supabase session, E2EE group keys, and Anycubic tokens inside Windows Credential Manager.
 pub struct CredentialStore;
 
 impl CredentialStore {
-    pub fn save_session_json(json: &str) -> Result<()> {
+    pub fn save_session_compact(compact: &SavedSessionCompact) -> Result<()> {
+        let json = Zeroizing::new(
+            serde_json::to_string(compact).context("Serializzazione sessione compatta fallita")?,
+        );
+        if utf16le_byte_len(&json) > CRED_MAX_UTF16_BYTES {
+            return Err(anyhow!(
+                "Sessione compatta supera il limite Windows Credential Manager"
+            ));
+        }
         let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_SESSION_USER)
             .context("Impossibile accedere a Windows Credential Manager")?;
-        entry
-            .set_password(json)
-            .context("Salvataggio sessione nel Credential Manager fallito")?;
+        if let Err(err) = entry.set_password(&json) {
+            error!("Errore salvataggio sessione nel Credential Manager: {err}");
+            return Err(anyhow!(
+                "Salvataggio sessione nel Credential Manager fallito: {err}"
+            ));
+        }
         Ok(())
     }
 
-    pub fn load_session_json() -> Result<Option<String>> {
+    pub fn load_session_compact() -> Result<Option<SavedSessionCompact>> {
         let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_SESSION_USER)
             .context("Impossibile accedere a Windows Credential Manager")?;
         match entry.get_password() {
-            Ok(secret) => Ok(Some(secret)),
+            Ok(secret) => {
+                let parsed = serde_json::from_str::<SavedSessionCompact>(&secret)
+                    .context("Sessione salvata nel Credential Manager corrotta")?;
+                Ok(Some(parsed))
+            }
             Err(keyring::Error::NoEntry) => Ok(None),
-            Err(err) => Err(anyhow!("Errore lettura Credential Manager: {err}")),
+            Err(err) => {
+                error!("Errore lettura sessione dal Credential Manager: {err}");
+                Err(anyhow!("Errore lettura Credential Manager: {err}"))
+            }
         }
     }
 
@@ -191,22 +315,121 @@ impl CredentialStore {
         }
     }
 
-    pub fn save_anycubic_token_json(json: &str) -> Result<()> {
-        let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ANYCUBIC_TOKEN_USER)
+    pub fn save_group_key(user_id: Uuid, group_id: Uuid, key_b64: &str) -> Result<()> {
+        if utf16le_byte_len(key_b64) > CRED_MAX_UTF16_BYTES {
+            return Err(anyhow!("Chiave gruppo troppo lunga per Credential Manager"));
+        }
+        let account = group_key_account(user_id, group_id);
+        let entry = keyring::Entry::new(KEYRING_SERVICE, &account)
             .context("Impossibile accedere a Windows Credential Manager")?;
-        entry
-            .set_password(json)
-            .context("Salvataggio token Anycubic nel Credential Manager fallito")?;
+        if let Err(err) = entry.set_password(key_b64) {
+            error!("Errore salvataggio chiave gruppo nel Credential Manager: {err}");
+            return Err(anyhow!(
+                "Salvataggio chiave gruppo nel Credential Manager fallito: {err}"
+            ));
+        }
         Ok(())
     }
 
-    pub fn load_anycubic_token_json() -> Result<Option<String>> {
-        let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ANYCUBIC_TOKEN_USER)
+    pub fn load_group_key(user_id: Uuid, group_id: Uuid) -> Result<Option<String>> {
+        let account = group_key_account(user_id, group_id);
+        let entry = keyring::Entry::new(KEYRING_SERVICE, &account)
             .context("Impossibile accedere a Windows Credential Manager")?;
         match entry.get_password() {
             Ok(secret) => Ok(Some(secret)),
             Err(keyring::Error::NoEntry) => Ok(None),
-            Err(err) => Err(anyhow!("Errore lettura token Anycubic Credential Manager: {err}")),
+            Err(err) => {
+                error!("Errore lettura chiave gruppo dal Credential Manager: {err}");
+                Err(anyhow!("Errore lettura chiave gruppo Credential Manager: {err}"))
+            }
+        }
+    }
+
+    pub fn clear_group_key(user_id: Uuid, group_id: Uuid) -> Result<()> {
+        let account = group_key_account(user_id, group_id);
+        let entry = keyring::Entry::new(KEYRING_SERVICE, &account)
+            .context("Impossibile accedere a Windows Credential Manager")?;
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(err) => Err(anyhow!("Errore rimozione chiave gruppo Credential Manager: {err}")),
+        }
+    }
+
+    pub fn save_anycubic_token_secret(secret: &AnycubicTokenSecret) -> Result<()> {
+        let compact = compact_anycubic_secret(secret);
+        let json = Zeroizing::new(serde_json::to_string(&compact)?);
+        let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ANYCUBIC_TOKEN_USER)
+            .context("Impossibile accedere a Windows Credential Manager")?;
+
+        if utf16le_byte_len(&json) <= CRED_MAX_UTF16_BYTES {
+            entry
+                .set_password(&json)
+                .context("Salvataggio token Anycubic nel Credential Manager fallito")?;
+            let _ = std::fs::remove_file(anycubic_overflow_path());
+            return Ok(());
+        }
+
+        // Token exceeds CredWriteW 2560-byte UTF-16LE limit: encrypt with a 32-byte key stored in Credential Manager
+        let mut raw_key = Zeroizing::new([0u8; 32]);
+        rand::thread_rng().fill_bytes(&mut *raw_key);
+        let key_b64 = Zeroizing::new(B64.encode(*raw_key));
+        let key_entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ANYCUBIC_OVERFLOW_KEY_USER)
+            .context("Impossibile accedere a Windows Credential Manager per overflow key")?;
+        key_entry
+            .set_password(&key_b64)
+            .context("Salvataggio chiave overflow Anycubic fallito")?;
+
+        let cipher = GroupCipher { key: raw_key };
+        let blob = cipher.encrypt_json(&compact, b"anycubic_token_overflow_v1")?;
+        let path = anycubic_overflow_path();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&path, serde_json::to_string(&blob)?)?;
+
+        entry
+            .set_password(OVERFLOW_MARKER)
+            .context("Salvataggio marker overflow Anycubic nel Credential Manager fallito")?;
+        Ok(())
+    }
+
+    pub fn load_anycubic_token_secret() -> Result<Option<AnycubicTokenSecret>> {
+        let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ANYCUBIC_TOKEN_USER)
+            .context("Impossibile accedere a Windows Credential Manager")?;
+        match entry.get_password() {
+            Ok(raw) if raw == OVERFLOW_MARKER => {
+                let key_entry =
+                    keyring::Entry::new(KEYRING_SERVICE, KEYRING_ANYCUBIC_OVERFLOW_KEY_USER)
+                        .context("Impossibile accedere a chiave overflow Anycubic")?;
+                let key_b64 = match key_entry.get_password() {
+                    Ok(k) => k,
+                    Err(keyring::Error::NoEntry) => return Ok(None),
+                    Err(err) => return Err(anyhow!("Errore lettura chiave overflow: {err}")),
+                };
+                let cipher = GroupCipher::from_key_b64(&key_b64)?;
+                let path = anycubic_overflow_path();
+                if !path.is_file() {
+                    return Ok(None);
+                }
+                let file_str = std::fs::read_to_string(&path)?;
+                let blob: EncryptedBlob = serde_json::from_str(&file_str)?;
+                let secret = cipher.decrypt_json::<AnycubicTokenSecret>(
+                    &blob,
+                    b"anycubic_token_overflow_v1",
+                )?;
+                Ok(Some(secret))
+            }
+            Ok(raw) => {
+                let parsed = serde_json::from_str::<AnycubicTokenSecret>(&raw)?;
+                Ok(Some(parsed))
+            }
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(err) => {
+                error!("Errore lettura token Anycubic Credential Manager: {err}");
+                Err(anyhow!(
+                    "Errore lettura token Anycubic Credential Manager: {err}"
+                ))
+            }
         }
     }
 
@@ -214,9 +437,16 @@ impl CredentialStore {
         let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ANYCUBIC_TOKEN_USER)
             .context("Impossibile accedere a Windows Credential Manager")?;
         match entry.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(err) => Err(anyhow!("Errore rimozione token Anycubic Credential Manager: {err}")),
+            Ok(()) | Err(keyring::Error::NoEntry) => {}
+            Err(err) => return Err(anyhow!("Errore rimozione token Anycubic Credential Manager: {err}")),
         }
+        if let Ok(key_entry) =
+            keyring::Entry::new(KEYRING_SERVICE, KEYRING_ANYCUBIC_OVERFLOW_KEY_USER)
+        {
+            let _ = key_entry.delete_credential();
+        }
+        let _ = std::fs::remove_file(anycubic_overflow_path());
+        Ok(())
     }
 }
 
@@ -278,6 +508,75 @@ mod tests {
         let blob = cipher_a.encrypt_json(&payload, b"aad").unwrap();
         let res: Result<SamplePayload> = cipher_b.decrypt_json(&blob, b"aad");
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn canary_creation_and_verification_rejects_wrong_passphrase_and_wrong_group() {
+        let salt = GroupCipher::generate_kdf_salt();
+        let group_id = Uuid::new_v4();
+        let other_group = Uuid::new_v4();
+        let cipher_ok = GroupCipher::derive_key("passphrase-corretta", &salt).unwrap();
+        let cipher_bad = GroupCipher::derive_key("passphrase-sbagliata", &salt).unwrap();
+
+        let canary = cipher_ok.create_canary(group_id).unwrap();
+        assert!(cipher_ok
+            .verify_canary(group_id, &canary.ciphertext_b64, &canary.nonce_b64)
+            .is_ok());
+        assert!(cipher_bad
+            .verify_canary(group_id, &canary.ciphertext_b64, &canary.nonce_b64)
+            .is_err());
+        assert!(cipher_ok
+            .verify_canary(other_group, &canary.ciphertext_b64, &canary.nonce_b64)
+            .is_err());
+    }
+
+    #[test]
+    fn group_cipher_export_and_reimport_preserves_key() {
+        let salt = GroupCipher::generate_kdf_salt();
+        let original = GroupCipher::derive_key("chiave-persistita", &salt).unwrap();
+        let key_b64 = original.export_key_b64();
+        assert_eq!(key_b64.len(), 44);
+        assert!(utf16le_byte_len(&key_b64) <= CRED_MAX_UTF16_BYTES);
+
+        let restored = GroupCipher::from_key_b64(&key_b64).unwrap();
+        let gid = Uuid::new_v4();
+        let canary = original.create_canary(gid).unwrap();
+        assert!(restored
+            .verify_canary(gid, &canary.ciphertext_b64, &canary.nonce_b64)
+            .is_ok());
+    }
+
+    #[test]
+    fn compact_session_stays_well_under_windows_credwrite_limit_and_reads_legacy_json() {
+        let compact = SavedSessionCompact {
+            refresh_token: "abc123def456_refresh_token".to_string(),
+            user_id: Uuid::new_v4(),
+            email: "utente.esempio@gmail.com".to_string(),
+        };
+        let compact_json = serde_json::to_string(&compact).unwrap();
+        assert!(utf16le_byte_len(&compact_json) < 400);
+
+        let legacy_json = serde_json::json!({
+            "access_token": "x".repeat(1200),
+            "refresh_token": "abc123def456_refresh_token",
+            "expires_at": "2027-01-02T12:00:00Z",
+            "user_id": compact.user_id,
+            "email": compact.email
+        })
+        .to_string();
+        let parsed_from_legacy: SavedSessionCompact = serde_json::from_str(&legacy_json).unwrap();
+        assert_eq!(parsed_from_legacy, compact);
+    }
+
+    #[test]
+    fn compact_anycubic_secret_deduplicates_identical_xx_token() {
+        let s = AnycubicTokenSecret {
+            raw_input_token: "eyJ_huge_token_payload".to_string(),
+            xx_token: Some("eyJ_huge_token_payload".to_string()),
+            updated_by: "Marco".to_string(),
+        };
+        let c = compact_anycubic_secret(&s);
+        assert!(c.xx_token.is_none());
     }
 
     #[test]

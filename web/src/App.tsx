@@ -1,37 +1,66 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import type { Session } from "@supabase/supabase-js";
 import {
+  AlertTriangle,
+  Archive,
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Copy,
   Disc,
   History,
   Layers,
+  Lock,
   LogOut,
   PackageOpen,
   Plus,
   Radio,
   RefreshCw,
+  RotateCcw,
+  Scale,
   UserPlus,
   Users,
+  X,
 } from "lucide-react";
 import { supabase } from "./lib/supabase";
-import { bytesToBase64, deriveGroupKey } from "./lib/crypto";
+import {
+  bytesToBase64,
+  createKeyCanary,
+  deriveGroupKey,
+  encryptLogPayload,
+  exportRawKeyB64,
+  importRawKeyB64,
+  verifyKeyCanary,
+} from "./lib/crypto";
 import { staggerCards } from "./lib/motion";
+import { computeFriendBalanceFromQuotas, computeQuotaSplit, round2 } from "./lib/spoolMath";
 import type {
   ActivePrintClaim,
   EncryptedPrintLogRow,
   GroupMember,
   GroupRecord,
   PrintAssignment,
+  PrintLogPayload,
   SpoolRow,
 } from "./types";
 import { LoginView } from "./views/LoginView";
 import { HistoryView } from "./views/HistoryView";
 import { LivePrintCard } from "./components/LivePrintCard";
-import { SpoolCard } from "./components/SpoolCard";
+import { SpoolCard, type WebSpoolActionTab } from "./components/SpoolCard";
 import { QuickActionModal } from "./components/QuickActionModal";
 
 type Tab = "spools" | "history";
 
-const SESSION_PASS_KEY = "spoolsplit_web_pass_";
+const ACTIVE_GROUP_KEY_PREFIX = "spoolsplit_web_active_group_";
+const DEVICE_KEY_PREFIX = "spoolsplit_web_key_";
+const SESSION_KEY_PREFIX = "spoolsplit_web_session_key_";
+const LEGACY_SESSION_PASS_KEY = "spoolsplit_web_pass_";
+
+const GROUP_SELECT =
+  "id,name,invite_code,kdf_salt,key_canary,key_canary_nonce,created_by,created_at,connected_printer_name,connected_printer_online,ace_slots_snapshot";
+
+const SPOOL_SELECT =
+  "id,group_id,name,material,color_hex,initial_total_grams,ace_slot,last_ace_slot,ace_sku,source,low_threshold_grams,archived,needs_setup,partner_reserved_remaining,updated_at,spool_quotas(id,group_id,spool_id,user_id,initial_grams,remaining_grams,updated_at)";
 
 export function App() {
   const bayGridRef = useRef<HTMLDivElement>(null);
@@ -49,17 +78,24 @@ export function App() {
   const [tab, setTab] = useState<Tab>("spools");
   const [realtimeConnected, setRealtimeConnected] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [groupLoadError, setGroupLoadError] = useState<string | null>(null);
+  const [actionErr, setActionErr] = useState<string | null>(null);
 
   const [modalOpen, setModalOpen] = useState(false);
-  const [modalTab, setModalTab] = useState<"new_spool" | "adjust">("new_spool");
+  const [modalTab, setModalTab] = useState<WebSpoolActionTab>("new_spool");
   const [modalSpool, setModalSpool] = useState<SpoolRow | null>(null);
   const [modalAceSlot, setModalAceSlot] = useState<number | null>(null);
+
+  const [groupDrawerOpen, setGroupDrawerOpen] = useState(false);
+  const [copiedInvite, setCopiedInvite] = useState(false);
+  const [showArchived, setShowArchived] = useState(false);
 
   const [onboardMode, setOnboardMode] = useState<"create" | "join">("create");
   const [groupNameInput, setGroupNameInput] = useState("Kobra 3 Condivisa");
   const [displayNameInput, setDisplayNameInput] = useState("");
   const [inviteCodeInput, setInviteCodeInput] = useState("");
   const [onboardPassphrase, setOnboardPassphrase] = useState("");
+  const [onboardRemember, setOnboardRemember] = useState(true);
   const [onboardBusy, setOnboardBusy] = useState(false);
   const [onboardErr, setOnboardErr] = useState<string | null>(null);
 
@@ -72,6 +108,12 @@ export function App() {
       setSession(nextSession);
       if (!nextSession) {
         setGroupKey(null);
+        setGroups([]);
+        setActiveGroup(null);
+        setMembers([]);
+        setSpools([]);
+        setClaim(null);
+        setLogs([]);
       }
     });
     return () => {
@@ -79,24 +121,55 @@ export function App() {
     };
   }, []);
 
+  const restoreSavedKeyForGroup = useCallback(
+    async (userId: string, grp: GroupRecord): Promise<CryptoKey | null> => {
+      const deviceRaw = localStorage.getItem(`${DEVICE_KEY_PREFIX}${userId}_${grp.id}`);
+      const sessionRaw = sessionStorage.getItem(`${SESSION_KEY_PREFIX}${grp.id}`);
+      const legacyPass = sessionStorage.getItem(`${LEGACY_SESSION_PASS_KEY}${grp.id}`);
+
+      let candidate: CryptoKey | null = null;
+      try {
+        if (deviceRaw) {
+          candidate = await importRawKeyB64(deviceRaw);
+        } else if (sessionRaw) {
+          candidate = await importRawKeyB64(sessionRaw);
+        } else if (legacyPass) {
+          candidate = await deriveGroupKey(legacyPass, grp.kdf_salt);
+        }
+      } catch {
+        localStorage.removeItem(`${DEVICE_KEY_PREFIX}${userId}_${grp.id}`);
+        sessionStorage.removeItem(`${SESSION_KEY_PREFIX}${grp.id}`);
+        sessionStorage.removeItem(`${LEGACY_SESSION_PASS_KEY}${grp.id}`);
+        return null;
+      }
+
+      if (!candidate) return null;
+
+      if (grp.key_canary && grp.key_canary_nonce) {
+        try {
+          await verifyKeyCanary(candidate, grp.id, grp.key_canary, grp.key_canary_nonce);
+        } catch {
+          localStorage.removeItem(`${DEVICE_KEY_PREFIX}${userId}_${grp.id}`);
+          sessionStorage.removeItem(`${SESSION_KEY_PREFIX}${grp.id}`);
+          sessionStorage.removeItem(`${LEGACY_SESSION_PASS_KEY}${grp.id}`);
+          return null;
+        }
+      }
+      return candidate;
+    },
+    [],
+  );
+
   const loadGroupData = useCallback(async (groupId: string) => {
     const [grpRes, membersRes, spoolsRes, claimRes, logsRes] = await Promise.all([
-      supabase
-        .from("groups")
-        .select(
-          "id,name,invite_code,kdf_salt,created_by,created_at,connected_printer_name,connected_printer_online,ace_slots_snapshot",
-        )
-        .eq("id", groupId)
-        .maybeSingle(),
+      supabase.from("groups").select(GROUP_SELECT).eq("id", groupId).maybeSingle(),
       supabase
         .from("group_members")
         .select("group_id,user_id,display_name,role,joined_at")
         .eq("group_id", groupId),
       supabase
         .from("spools")
-        .select(
-          "id,group_id,name,material,color_hex,initial_total_grams,ace_slot,last_ace_slot,ace_sku,source,low_threshold_grams,archived,updated_at,spool_quotas(id,group_id,spool_id,user_id,initial_grams,remaining_grams,updated_at)",
-        )
+        .select(SPOOL_SELECT)
         .eq("group_id", groupId)
         .order("updated_at", { ascending: false }),
       supabase
@@ -123,37 +196,51 @@ export function App() {
     if (logsRes.data) setLogs(logsRes.data as EncryptedPrintLogRow[]);
   }, []);
 
-  const loadGroupsAndRestore = useCallback(async () => {
-    if (!session) return;
-    setRefreshing(true);
-    try {
-      const { data: grpList } = await supabase
-        .from("groups")
-        .select(
-          "id,name,invite_code,kdf_salt,created_by,created_at,connected_printer_name,connected_printer_online,ace_slots_snapshot",
-        )
-        .order("created_at", { ascending: true });
+  const loadGroupsAndRestore = useCallback(
+    async (preferredGroupId?: string) => {
+      if (!session) return;
+      setRefreshing(true);
+      setGroupLoadError(null);
+      try {
+        const { data: grpList, error } = await supabase
+          .from("groups")
+          .select(GROUP_SELECT)
+          .order("created_at", { ascending: true });
 
-      const list = (grpList ?? []) as GroupRecord[];
-      setGroups(list);
-
-      const selected =
-        (activeGroup && list.find((g) => g.id === activeGroup.id)) ?? list[0] ?? null;
-      setActiveGroup(selected);
-
-      if (selected) {
-        await loadGroupData(selected.id);
-        const savedPass = sessionStorage.getItem(`${SESSION_PASS_KEY}${selected.id}`);
-        if (savedPass && !groupKey) {
-          deriveGroupKey(savedPass, selected.kdf_salt)
-            .then(setGroupKey)
-            .catch(() => sessionStorage.removeItem(`${SESSION_PASS_KEY}${selected.id}`));
+        if (error) {
+          throw new Error(error.message);
         }
+
+        const list = (grpList ?? []) as GroupRecord[];
+        setGroups(list);
+
+        const storedPreferred = localStorage.getItem(
+          `${ACTIVE_GROUP_KEY_PREFIX}${session.user.id}`,
+        );
+        const targetId = preferredGroupId ?? activeGroup?.id ?? storedPreferred;
+        const selected =
+          (targetId ? list.find((g) => g.id === targetId) : undefined) ?? list[0] ?? null;
+
+        setActiveGroup(selected);
+
+        if (selected) {
+          localStorage.setItem(`${ACTIVE_GROUP_KEY_PREFIX}${session.user.id}`, selected.id);
+          await loadGroupData(selected.id);
+          if (!groupKey || (activeGroup && activeGroup.id !== selected.id)) {
+            const restored = await restoreSavedKeyForGroup(session.user.id, selected);
+            setGroupKey(restored);
+          }
+        }
+      } catch (err) {
+        setGroupLoadError(
+          `Impossibile caricare i gruppi (${err instanceof Error ? err.message : String(err)}).`,
+        );
+      } finally {
+        setRefreshing(false);
       }
-    } finally {
-      setRefreshing(false);
-    }
-  }, [session, activeGroup, groupKey, loadGroupData]);
+    },
+    [session, activeGroup, groupKey, loadGroupData, restoreSavedKeyForGroup],
+  );
 
   useEffect(() => {
     if (session) {
@@ -224,11 +311,52 @@ export function App() {
     }
   }, [activeGroup?.id, tab, activeSpoolsCount]);
 
+  const persistKeyForGroup = useCallback(
+    async (
+      key: CryptoKey,
+      groupId: string,
+      rememberMode: "none" | "session" | "device",
+    ) => {
+      if (!session) return;
+      const rawB64 = await exportRawKeyB64(key);
+      if (rememberMode === "device") {
+        localStorage.setItem(`${DEVICE_KEY_PREFIX}${session.user.id}_${groupId}`, rawB64);
+        sessionStorage.setItem(`${SESSION_KEY_PREFIX}${groupId}`, rawB64);
+      } else if (rememberMode === "session") {
+        sessionStorage.setItem(`${SESSION_KEY_PREFIX}${groupId}`, rawB64);
+      }
+    },
+    [session],
+  );
+
+  const handleUnlockKey = useCallback(
+    async (key: CryptoKey, rememberMode: "none" | "session" | "device") => {
+      setGroupKey(key);
+      if (activeGroup) {
+        await persistKeyForGroup(key, activeGroup.id, rememberMode);
+      }
+    },
+    [activeGroup, persistKeyForGroup],
+  );
+
+  const handleLockKey = useCallback(() => {
+    setGroupKey(null);
+    if (activeGroup) {
+      sessionStorage.removeItem(`${SESSION_KEY_PREFIX}${activeGroup.id}`);
+      sessionStorage.removeItem(`${LEGACY_SESSION_PASS_KEY}${activeGroup.id}`);
+      if (session) {
+        localStorage.removeItem(`${DEVICE_KEY_PREFIX}${session.user.id}_${activeGroup.id}`);
+      }
+    }
+  }, [activeGroup, session]);
+
   const handleGroupOnboard = async (e: FormEvent) => {
     e.preventDefault();
+    if (!session) return;
     setOnboardErr(null);
     setOnboardBusy(true);
     try {
+      let targetGroup: GroupRecord;
       if (onboardMode === "create") {
         const saltBytes = new Uint8Array(16);
         crypto.getRandomValues(saltBytes);
@@ -239,23 +367,48 @@ export function App() {
           p_display_name: displayNameInput.trim(),
         });
         if (error) throw new Error(error.message);
-        const created = grp as GroupRecord;
-        const key = await deriveGroupKey(onboardPassphrase, created.kdf_salt);
+        targetGroup = grp as GroupRecord;
+        const key = await deriveGroupKey(onboardPassphrase, targetGroup.kdf_salt);
+        const canary = await createKeyCanary(key, targetGroup.id);
+        await supabase.rpc("set_group_key_canary", {
+          p_group_id: targetGroup.id,
+          p_canary: canary.ciphertextB64,
+          p_nonce: canary.nonceB64,
+        });
         setGroupKey(key);
-        sessionStorage.setItem(`${SESSION_PASS_KEY}${created.id}`, onboardPassphrase);
+        await persistKeyForGroup(key, targetGroup.id, onboardRemember ? "device" : "session");
       } else {
         const { data: grp, error } = await supabase.rpc("join_group_by_invite", {
           p_invite_code: inviteCodeInput.trim().toUpperCase(),
           p_display_name: displayNameInput.trim(),
         });
         if (error) throw new Error(error.message);
-        const joined = grp as GroupRecord;
-        const key = await deriveGroupKey(onboardPassphrase, joined.kdf_salt);
+        targetGroup = grp as GroupRecord;
+        localStorage.setItem(`${ACTIVE_GROUP_KEY_PREFIX}${session.user.id}`, targetGroup.id);
+
+        const key = await deriveGroupKey(onboardPassphrase, targetGroup.kdf_salt);
+        if (targetGroup.key_canary && targetGroup.key_canary_nonce) {
+          await verifyKeyCanary(
+            key,
+            targetGroup.id,
+            targetGroup.key_canary,
+            targetGroup.key_canary_nonce,
+          );
+        } else {
+          const canary = await createKeyCanary(key, targetGroup.id);
+          await supabase.rpc("set_group_key_canary", {
+            p_group_id: targetGroup.id,
+            p_canary: canary.ciphertextB64,
+            p_nonce: canary.nonceB64,
+          });
+        }
         setGroupKey(key);
-        sessionStorage.setItem(`${SESSION_PASS_KEY}${joined.id}`, onboardPassphrase);
+        await persistKeyForGroup(key, targetGroup.id, onboardRemember ? "device" : "session");
       }
+
       setOnboardPassphrase("");
-      await loadGroupsAndRestore();
+      setGroupDrawerOpen(false);
+      await loadGroupsAndRestore(targetGroup.id);
     } catch (err) {
       setOnboardErr(String(err));
     } finally {
@@ -280,15 +433,30 @@ export function App() {
   }
 
   const myUserId = session.user.id;
-  const partnerName =
-    members.find((m) => m.user_id !== myUserId)?.display_name ?? "Amico";
+  const partner = members.find((m) => m.user_id !== myUserId);
+  const partnerName = partner?.display_name ?? "Amico";
   const activeSpools = spools.filter((s) => !s.archived);
   const mountedSpools = activeSpools.filter((s) => s.ace_slot !== null);
   const shelfSpools = activeSpools.filter((s) => s.ace_slot === null);
+  const archivedSpools = spools.filter((s) => s.archived);
+
+  const friendBalance = computeFriendBalanceFromQuotas(
+    spools.map((s) => ({
+      id: s.id,
+      name: s.name,
+      archived: s.archived,
+      quotas: s.spool_quotas.map((q) => ({
+        user_id: q.user_id,
+        remaining_grams: Number(q.remaining_grams),
+      })),
+    })),
+    myUserId,
+    partner?.user_id ?? null,
+  );
 
   const handleUpdateClaim = async (assignment: PrintAssignment) => {
     if (!activeGroup) return;
-    const partnerUid = members.find((m) => m.user_id !== myUserId)?.user_id ?? myUserId;
+    const partnerUid = partner?.user_id ?? myUserId;
     const claimedUid = assignment === "partner_user" ? partnerUid : myUserId;
     const splitMode = assignment === "split5050" ? "shared_50_50" : "owner";
 
@@ -313,28 +481,262 @@ export function App() {
     await loadGroupData(activeGroup.id);
   };
 
-  const handleArchiveSpool = async (spoolId: string) => {
+  const handleArchiveSpool = async (spoolId: string, archived = true) => {
     if (!activeGroup) return;
     await supabase
       .from("spools")
-      .update({ archived: true, ace_slot: null })
+      .update({
+        archived,
+        ...(archived ? { ace_slot: null } : {}),
+        updated_at: new Date().toISOString(),
+      })
       .eq("id", spoolId);
     await loadGroupData(activeGroup.id);
   };
 
-  const handleUnlockKey = (key: CryptoKey, rememberInSession: boolean, passphrase: string) => {
-    setGroupKey(key);
-    if (rememberInSession && activeGroup) {
-      sessionStorage.setItem(`${SESSION_PASS_KEY}${activeGroup.id}`, passphrase);
+  const handleQuickConfirmNew = async (spool: SpoolRow) => {
+    if (!activeGroup) return;
+    setActionErr(null);
+    const nom = Number(spool.initial_total_grams || 1000);
+    const split = computeQuotaSplit({
+      nominalGrams: nom,
+      actualRemainingGrams: nom,
+      splitMode: "split_50_50",
+      myUserId,
+      partnerUserId: partner?.user_id ?? null,
+    });
+
+    let encPayload: string | null = null;
+    let nonce: string | null = null;
+    if (groupKey) {
+      const payload: PrintLogPayload = {
+        filename: "Calibrazione bobina",
+        total_layers: 0,
+        stopped_at_layer: null,
+        slot_breakdown_grams: {},
+        expected_grams: nom,
+        actual_grams: nom,
+        saved_grams: 0,
+        assignment: "split5050",
+        stop_reason: "Setup iniziale confermato",
+        notes: "Confermata bobina nuova 100% (50/50)",
+      };
+      const enc = await encryptLogPayload(groupKey, payload, activeGroup.id, spool.id);
+      encPayload = enc.ciphertextB64;
+      nonce = enc.nonceB64;
+    }
+
+    const { error } = await supabase.rpc("calibrate_spool_quotas", {
+      p_spool_id: spool.id,
+      p_new_quotas: split.quotas,
+      p_partner_reserved_remaining: split.partnerReservedRemaining,
+      p_needs_setup: false,
+      p_log_id: encPayload ? crypto.randomUUID() : null,
+      p_encrypted_payload: encPayload,
+      p_nonce: nonce,
+    });
+    if (error) {
+      setActionErr(error.message);
+      return;
+    }
+    await loadGroupData(activeGroup.id);
+  };
+
+  const handleSettleBalance = async () => {
+    if (!activeGroup || friendBalance.per_spool_debts.length === 0) return;
+    if (!groupKey) {
+      setTab("history");
+      setActionErr("Sblocca prima la chiave E2EE nello Storico per compensare le quote.");
+      return;
+    }
+    setActionErr(null);
+    for (const debt of friendBalance.per_spool_debts) {
+      const targetSpool = spools.find((s) => s.id === debt.spool_id);
+      const creditorRem = Number(
+        targetSpool?.spool_quotas.find((q) => q.user_id === debt.creditor_user_id)
+          ?.remaining_grams ?? 0,
+      );
+      if (creditorRem <= 0.01) continue;
+      const settleAmount = round2(Math.min(debt.amount_grams, creditorRem));
+      if (settleAmount <= 0.01) continue;
+
+      const debtorName =
+        members.find((m) => m.user_id === debt.debtor_user_id)?.display_name ?? "Membro";
+      const creditorName =
+        members.find((m) => m.user_id === debt.creditor_user_id)?.display_name ?? "Amico";
+      const payload: PrintLogPayload = {
+        filename: "Compensazione quota",
+        total_layers: 0,
+        stopped_at_layer: null,
+        slot_breakdown_grams: {},
+        expected_grams: 0,
+        actual_grams: 0,
+        saved_grams: 0,
+        assignment: "split5050",
+        stop_reason: "Compensazione saldo tra amici",
+        notes: `${debtorName} compensa ${settleAmount.toFixed(1)}g verso ${creditorName}`,
+      };
+      const { ciphertextB64, nonceB64 } = await encryptLogPayload(
+        groupKey,
+        payload,
+        activeGroup.id,
+        debt.spool_id,
+      );
+      const { error } = await supabase.rpc("record_print_usage", {
+        p_log_id: crypto.randomUUID(),
+        p_group_id: activeGroup.id,
+        p_spool_id: debt.spool_id,
+        p_status: "manual_adjustment",
+        p_grams_deducted: 0,
+        p_encrypted_payload: ciphertextB64,
+        p_nonce: nonceB64,
+        p_deductions: [
+          { user_id: debt.debtor_user_id, grams: -settleAmount },
+          { user_id: debt.creditor_user_id, grams: settleAmount },
+        ],
+        p_cloud_project_id: null,
+      });
+      if (error) {
+        setActionErr(error.message);
+        return;
+      }
+    }
+    await loadGroupData(activeGroup.id);
+  };
+
+  const handleSelectGroup = async (gid: string) => {
+    const g = groups.find((x) => x.id === gid) ?? null;
+    setActiveGroup(g);
+    if (g && session) {
+      localStorage.setItem(`${ACTIVE_GROUP_KEY_PREFIX}${session.user.id}`, g.id);
+      const restored = await restoreSavedKeyForGroup(session.user.id, g);
+      setGroupKey(restored);
+      await loadGroupData(g.id);
+    } else {
+      setGroupKey(null);
     }
   };
 
-  const handleLockKey = () => {
-    setGroupKey(null);
-    if (activeGroup) {
-      sessionStorage.removeItem(`${SESSION_PASS_KEY}${activeGroup.id}`);
-    }
+  const copyInvite = async () => {
+    if (!activeGroup) return;
+    await navigator.clipboard.writeText(activeGroup.invite_code);
+    setCopiedInvite(true);
+    setTimeout(() => setCopiedInvite(false), 1800);
   };
+
+  const renderGroupOnboardForm = (compactTitle?: string) => (
+    <form
+      onSubmit={handleGroupOnboard}
+      className="rounded-2xl border border-[#2E2A26] bg-[#181614] p-4 space-y-3.5 text-xs"
+    >
+      <h2 className="text-sm font-semibold text-[#F3EFEA]">
+        {compactTitle ?? "Configura il gruppo condiviso"}
+      </h2>
+
+      <div className="grid grid-cols-2 rounded-xl bg-[#0C0B0A] p-0.5 border border-[#2E2A26]">
+        <button
+          type="button"
+          onClick={() => setOnboardMode("create")}
+          className={`tactile-btn py-1.5 rounded-lg font-medium flex items-center justify-center gap-1 cursor-pointer ${
+            onboardMode === "create"
+              ? "bg-[#1E1B18] text-[#F3EFEA] border border-[#433D37]"
+              : "text-[#A8A095] border border-transparent"
+          }`}
+        >
+          <Users className="w-3.5 h-3.5" /> Crea gruppo
+        </button>
+        <button
+          type="button"
+          onClick={() => setOnboardMode("join")}
+          className={`tactile-btn py-1.5 rounded-lg font-medium flex items-center justify-center gap-1 cursor-pointer ${
+            onboardMode === "join"
+              ? "bg-[#1E1B18] text-[#F3EFEA] border border-[#433D37]"
+              : "text-[#A8A095] border border-transparent"
+          }`}
+        >
+          <UserPlus className="w-3.5 h-3.5" /> Unisciti
+        </button>
+      </div>
+
+      {onboardMode === "create" ? (
+        <label className="block space-y-1">
+          <span className="text-[#A8A095]">Nome gruppo</span>
+          <input
+            type="text"
+            required
+            value={groupNameInput}
+            onChange={(e) => setGroupNameInput(e.target.value)}
+            className="w-full rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-3 py-2 text-[#F3EFEA]"
+          />
+        </label>
+      ) : (
+        <label className="block space-y-1">
+          <span className="text-[#A8A095]">Codice invito</span>
+          <input
+            type="text"
+            required
+            value={inviteCodeInput}
+            onChange={(e) => setInviteCodeInput(e.target.value.toUpperCase())}
+            placeholder="es. A1B2C3D4"
+            className="w-full rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-3 py-2 font-mono uppercase text-[#F3EFEA]"
+          />
+        </label>
+      )}
+
+      <label className="block space-y-1">
+        <span className="text-[#A8A095]">Il tuo nome</span>
+        <input
+          type="text"
+          required
+          placeholder="es. Marco"
+          value={displayNameInput}
+          onChange={(e) => setDisplayNameInput(e.target.value)}
+          className="w-full rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-3 py-2 text-[#F3EFEA]"
+        />
+      </label>
+
+      <label className="block space-y-1">
+        <span className="text-[#A8A095]">Passphrase condivisa E2EE</span>
+        <input
+          type="password"
+          required
+          minLength={4}
+          value={onboardPassphrase}
+          onChange={(e) => setOnboardPassphrase(e.target.value)}
+          placeholder="Frase segreta scelta tra voi due"
+          className="w-full rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-3 py-2 text-[#F3EFEA]"
+        />
+      </label>
+
+      <label className="flex items-center gap-2 text-[11px] text-[#A8A095] cursor-pointer">
+        <input
+          type="checkbox"
+          checked={onboardRemember}
+          onChange={(e) => setOnboardRemember(e.target.checked)}
+          className="accent-[#FF5C1B]"
+        />
+        Ricorda chiave sblocco su questo dispositivo
+      </label>
+
+      <button
+        type="submit"
+        disabled={onboardBusy}
+        className="tactile-btn w-full py-2.5 rounded-xl bg-[#FF5C1B] hover:bg-[#E54D10] disabled:opacity-50 text-sm font-semibold text-[#11100F] cursor-pointer"
+      >
+        {onboardBusy
+          ? "Configurazione..."
+          : onboardMode === "create"
+            ? "Crea gruppo"
+            : "Unisciti al gruppo"}
+      </button>
+
+      {onboardErr && (
+        <p className="rounded-xl border border-[#F04438]/40 bg-[#F04438]/10 p-2 text-[#FECACA]">
+          {onboardErr}
+        </p>
+      )}
+    </form>
+  );
 
   return (
     <div className="min-h-screen bg-[#11100F] text-[#F3EFEA] pb-24 sm:pb-8">
@@ -430,6 +832,18 @@ export function App() {
               </button>
             )}
 
+            {activeGroup && (
+              <button
+                type="button"
+                onClick={() => setGroupDrawerOpen(true)}
+                className="tactile-btn p-2 rounded-xl bg-[#181614] hover:bg-[#1E1B18] border border-[#2E2A26] text-[#E6DFD6] cursor-pointer"
+                title="Gruppo e Account"
+                aria-label="Gruppo e Account"
+              >
+                <Users className="w-4 h-4 text-[#5BC0EB]" />
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() =>
@@ -456,15 +870,26 @@ export function App() {
       </header>
 
       <main className="max-w-4xl mx-auto p-4 space-y-4">
+        {groupLoadError && (
+          <div className="rounded-2xl border border-[#F04438]/50 bg-[#F04438]/10 p-3.5 flex flex-wrap items-center justify-between gap-2 text-xs text-[#FECACA]">
+            <span className="flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-[#F04438] shrink-0" />
+              <span>{groupLoadError}</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => loadGroupsAndRestore()}
+              className="tactile-btn px-3 py-1.5 rounded-lg bg-[#F04438] text-white font-semibold cursor-pointer"
+            >
+              Riprova
+            </button>
+          </div>
+        )}
+
         {groups.length > 1 && (
           <select
             value={activeGroup?.id ?? ""}
-            onChange={(e) => {
-              const g = groups.find((x) => x.id === e.target.value) ?? null;
-              setActiveGroup(g);
-              setGroupKey(null);
-              if (g) loadGroupData(g.id);
-            }}
+            onChange={(e) => handleSelectGroup(e.target.value)}
             className="w-full sm:w-auto rounded-xl bg-[#181614] border border-[#2E2A26] px-3 py-2 text-xs text-[#F3EFEA]"
           >
             {groups.map((g) => (
@@ -475,109 +900,9 @@ export function App() {
           </select>
         )}
 
-        {!activeGroup ? (
-          <form
-            onSubmit={handleGroupOnboard}
-            className="max-w-md mx-auto rounded-2xl border border-[#2E2A26] bg-[#181614] p-4 space-y-3.5 text-xs"
-          >
-            <h2 className="text-sm font-semibold text-[#F3EFEA]">
-              Configura il gruppo condiviso
-            </h2>
-
-            <div className="grid grid-cols-2 rounded-xl bg-[#0C0B0A] p-0.5 border border-[#2E2A26]">
-              <button
-                type="button"
-                onClick={() => setOnboardMode("create")}
-                className={`tactile-btn py-1.5 rounded-lg font-medium flex items-center justify-center gap-1 cursor-pointer ${
-                  onboardMode === "create"
-                    ? "bg-[#1E1B18] text-[#F3EFEA] border border-[#433D37]"
-                    : "text-[#A8A095] border border-transparent"
-                }`}
-              >
-                <Users className="w-3.5 h-3.5" /> Crea gruppo
-              </button>
-              <button
-                type="button"
-                onClick={() => setOnboardMode("join")}
-                className={`tactile-btn py-1.5 rounded-lg font-medium flex items-center justify-center gap-1 cursor-pointer ${
-                  onboardMode === "join"
-                    ? "bg-[#1E1B18] text-[#F3EFEA] border border-[#433D37]"
-                    : "text-[#A8A095] border border-transparent"
-                }`}
-              >
-                <UserPlus className="w-3.5 h-3.5" /> Unisciti
-              </button>
-            </div>
-
-            {onboardMode === "create" ? (
-              <label className="block space-y-1">
-                <span className="text-[#A8A095]">Nome gruppo</span>
-                <input
-                  type="text"
-                  required
-                  value={groupNameInput}
-                  onChange={(e) => setGroupNameInput(e.target.value)}
-                  className="w-full rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-3 py-2 text-[#F3EFEA]"
-                />
-              </label>
-            ) : (
-              <label className="block space-y-1">
-                <span className="text-[#A8A095]">Codice invito</span>
-                <input
-                  type="text"
-                  required
-                  value={inviteCodeInput}
-                  onChange={(e) => setInviteCodeInput(e.target.value.toUpperCase())}
-                  placeholder="es. A1B2C3D4"
-                  className="w-full rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-3 py-2 font-mono uppercase text-[#F3EFEA]"
-                />
-              </label>
-            )}
-
-            <label className="block space-y-1">
-              <span className="text-[#A8A095]">Il tuo nome</span>
-              <input
-                type="text"
-                required
-                placeholder="es. Marco"
-                value={displayNameInput}
-                onChange={(e) => setDisplayNameInput(e.target.value)}
-                className="w-full rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-3 py-2 text-[#F3EFEA]"
-              />
-            </label>
-
-            <label className="block space-y-1">
-              <span className="text-[#A8A095]">Passphrase condivisa E2EE</span>
-              <input
-                type="password"
-                required
-                minLength={4}
-                value={onboardPassphrase}
-                onChange={(e) => setOnboardPassphrase(e.target.value)}
-                placeholder="Frase segreta scelta tra voi due"
-                className="w-full rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-3 py-2 text-[#F3EFEA]"
-              />
-            </label>
-
-            <button
-              type="submit"
-              disabled={onboardBusy}
-              className="tactile-btn w-full py-2.5 rounded-xl bg-[#FF5C1B] hover:bg-[#E54D10] disabled:opacity-50 text-sm font-semibold text-[#11100F] cursor-pointer"
-            >
-              {onboardBusy
-                ? "Configurazione..."
-                : onboardMode === "create"
-                  ? "Crea gruppo"
-                  : "Unisciti al gruppo"}
-            </button>
-
-            {onboardErr && (
-              <p className="rounded-xl border border-[#F04438]/40 bg-[#F04438]/10 p-2 text-[#FECACA]">
-                {onboardErr}
-              </p>
-            )}
-          </form>
-        ) : (
+        {!activeGroup && !groupLoadError ? (
+          <div className="max-w-md mx-auto">{renderGroupOnboardForm()}</div>
+        ) : activeGroup ? (
           <>
             <LivePrintCard
               group={activeGroup}
@@ -589,8 +914,44 @@ export function App() {
               onUpdateClaim={handleUpdateClaim}
             />
 
+            {actionErr && (
+              <div className="rounded-xl border border-[#F04438]/40 bg-[#F04438]/10 p-2.5 text-xs text-[#FCA5A5]">
+                {actionErr}
+              </div>
+            )}
+
             {tab === "spools" ? (
               <div className="space-y-4">
+                {friendBalance.per_spool_debts.length > 0 && (
+                  <div className="rounded-2xl border border-[#F04438]/50 bg-[#F04438]/10 p-3.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="space-y-0.5 min-w-0">
+                      <div className="flex items-center gap-1.5 font-semibold text-[#FECACA]">
+                        <Scale className="w-4 h-4 text-[#F04438] shrink-0" />
+                        <span>Saldo tra amici:</span>
+                        <span className="font-mono tabular-nums text-[#F04438]">
+                          {friendBalance.net_grams_owed_to_me < 0
+                            ? `Devi ${Math.abs(friendBalance.net_grams_owed_to_me).toFixed(1)}g a ${partnerName}`
+                            : friendBalance.net_grams_owed_to_me > 0
+                              ? `${partnerName} ti deve ${friendBalance.net_grams_owed_to_me.toFixed(1)}g`
+                              : "Debiti incrociati in pari"}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-[#FCA5A5]/90 truncate">
+                        {friendBalance.per_spool_debts
+                          .map((d) => `${d.spool_name}: -${d.amount_grams.toFixed(1)}g`)
+                          .join(" · ")}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleSettleBalance}
+                      className="tactile-btn px-3 py-1.5 rounded-lg bg-[#F04438] hover:bg-[#DC2626] text-white font-semibold shrink-0 cursor-pointer"
+                    >
+                      Compensa quota
+                    </button>
+                  </div>
+                )}
+
                 <section className="space-y-2.5">
                   <div className="flex items-center justify-between">
                     <h2 className="text-sm font-semibold text-[#F3EFEA] flex items-center gap-2">
@@ -612,13 +973,14 @@ export function App() {
                               isPrintingSlot={
                                 claim?.status === "printing" && claim.spool_id === spool.id
                               }
-                              onQuickAdjust={(sp) => {
-                                setModalTab("adjust");
+                              onOpenModal={(sp, nextTab) => {
+                                setModalTab(nextTab);
                                 setModalSpool(sp);
                                 setModalOpen(true);
                               }}
+                              onQuickConfirmNew={handleQuickConfirmNew}
                               onMoveSlot={handleMoveSlot}
-                              onArchive={handleArchiveSpool}
+                              onArchive={(id) => handleArchiveSpool(id, true)}
                             />
                           </div>
                         );
@@ -681,18 +1043,79 @@ export function App() {
                           spool={spool}
                           members={members}
                           myUserId={myUserId}
-                          onQuickAdjust={(sp) => {
-                            setModalTab("adjust");
+                          onOpenModal={(sp, nextTab) => {
+                            setModalTab(nextTab);
                             setModalSpool(sp);
                             setModalOpen(true);
                           }}
+                          onQuickConfirmNew={handleQuickConfirmNew}
                           onMoveSlot={handleMoveSlot}
-                          onArchive={handleArchiveSpool}
+                          onArchive={(id) => handleArchiveSpool(id, true)}
                         />
                       ))}
                     </div>
                   )}
                 </section>
+
+                {archivedSpools.length > 0 && (
+                  <section className="space-y-2 pt-2 border-t border-[#2E2A26]">
+                    <button
+                      type="button"
+                      onClick={() => setShowArchived((v) => !v)}
+                      className="w-full flex items-center justify-between text-xs font-medium text-[#A8A095] hover:text-[#F3EFEA] py-1 cursor-pointer"
+                    >
+                      <span className="inline-flex items-center gap-2">
+                        <Archive className="w-3.5 h-3.5" />
+                        Bobine archiviate ({archivedSpools.length})
+                      </span>
+                      {showArchived ? (
+                        <ChevronUp className="w-4 h-4" />
+                      ) : (
+                        <ChevronDown className="w-4 h-4" />
+                      )}
+                    </button>
+
+                    {showArchived && (
+                      <div className="space-y-2">
+                        {archivedSpools.map((spool) => {
+                          const rem = spool.spool_quotas.reduce(
+                            (acc, q) => acc + Number(q.remaining_grams),
+                            0,
+                          );
+                          return (
+                            <div
+                              key={spool.id}
+                              className="rounded-xl border border-[#2E2A26] bg-[#181614] px-3 py-2.5 flex items-center justify-between gap-2 text-xs"
+                            >
+                              <div className="flex items-center gap-2.5 min-w-0">
+                                <span
+                                  className="w-3 h-3 rounded-full border border-white/20 shrink-0"
+                                  style={{ backgroundColor: spool.color_hex }}
+                                />
+                                <div className="min-w-0">
+                                  <span className="font-medium text-[#F3EFEA] truncate block">
+                                    {spool.name}
+                                  </span>
+                                  <span className="font-mono text-[11px] text-[#A8A095] tabular-nums">
+                                    {spool.material} · Residui {rem.toFixed(1)}g
+                                  </span>
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => handleArchiveSpool(spool.id, false)}
+                                className="tactile-btn inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#1E1B18] hover:bg-[#26221E] border border-[#2E2A26] text-[#E6DFD6] shrink-0 cursor-pointer"
+                              >
+                                <RotateCcw className="w-3 h-3 text-[#34D399]" />
+                                Ripristina
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </section>
+                )}
               </div>
             ) : (
               <HistoryView
@@ -706,8 +1129,108 @@ export function App() {
               />
             )}
           </>
-        )}
+        ) : null}
       </main>
+
+      {/* Group & Account Drawer Modal */}
+      {groupDrawerOpen && activeGroup && (
+        <div className="fixed inset-0 z-50 bg-black/75 flex items-end sm:items-center justify-center p-0 sm:p-4">
+          <div className="w-full sm:max-w-md max-h-[90vh] overflow-y-auto rounded-t-2xl sm:rounded-2xl border border-[#2E2A26] bg-[#181614] p-4 space-y-3.5 text-xs pb-safe">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2 font-semibold text-sm text-[#F3EFEA]">
+                <Users className="w-4 h-4 text-[#FF5C1B]" />
+                Gruppo e Account
+              </div>
+              <button
+                type="button"
+                onClick={() => setGroupDrawerOpen(false)}
+                className="tactile-btn p-1.5 rounded-lg text-[#A8A095] hover:text-[#F3EFEA] cursor-pointer"
+                aria-label="Chiudi"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="rounded-xl border border-[#2E2A26] bg-[#0C0B0A] p-3 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <span className="text-[11px] text-[#A8A095] block">Gruppo attivo</span>
+                  <span className="text-sm font-semibold text-[#F3EFEA]">{activeGroup.name}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={copyInvite}
+                  className="tactile-btn inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#181614] border border-[#2E2A26] font-mono text-[11px] text-[#E6DFD6] cursor-pointer"
+                >
+                  {copiedInvite ? (
+                    <Check className="w-3 h-3 text-[#34D399]" />
+                  ) : (
+                    <Copy className="w-3 h-3 text-[#5BC0EB]" />
+                  )}
+                  {copiedInvite ? "Copiato" : activeGroup.invite_code}
+                </button>
+              </div>
+
+              {groups.length > 1 && (
+                <label className="block space-y-1">
+                  <span className="text-[11px] text-[#A8A095]">Cambia gruppo</span>
+                  <select
+                    value={activeGroup.id}
+                    onChange={(e) => handleSelectGroup(e.target.value)}
+                    className="w-full rounded-lg bg-[#181614] border border-[#2E2A26] px-2.5 py-1.5 text-[#F3EFEA]"
+                  >
+                    {groups.map((g) => (
+                      <option key={g.id} value={g.id}>
+                        {g.name} ({g.invite_code})
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+
+              <div className="flex flex-wrap gap-1.5">
+                {members.map((m) => (
+                  <span
+                    key={m.user_id}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#181614] border border-[#2E2A26] text-[11px] text-[#E6DFD6]"
+                  >
+                    <span>{m.display_name}</span>
+                    <span className="text-[10px] font-mono uppercase text-[#A8A095]">
+                      {m.role === "owner" ? "Owner" : "Membro"}
+                    </span>
+                  </span>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap gap-2">
+              {groupKey && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    handleLockKey();
+                    setGroupDrawerOpen(false);
+                  }}
+                  className="tactile-btn flex-1 inline-flex items-center justify-center gap-1.5 py-2 rounded-xl bg-[#0C0B0A] border border-[#2E2A26] text-[#E6DFD6] cursor-pointer"
+                >
+                  <Lock className="w-3.5 h-3.5 text-[#E0A44B]" />
+                  Blocca chiave
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => supabase.auth.signOut()}
+                className="tactile-btn flex-1 inline-flex items-center justify-center gap-1.5 py-2 rounded-xl bg-[#F04438]/15 border border-[#F04438]/40 text-[#FCA5A5] cursor-pointer"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                Esci ({session.user.email})
+              </button>
+            </div>
+
+            {renderGroupOnboardForm("Crea o Unisciti a un altro gruppo")}
+          </div>
+        </div>
+      )}
 
       {/* Mobile Bottom Navigation */}
       {activeGroup && (
@@ -761,6 +1284,7 @@ export function App() {
           group={activeGroup}
           members={members}
           spools={spools}
+          logs={logs}
           myUserId={myUserId}
           groupKey={groupKey}
           onUnlockKey={handleUnlockKey}

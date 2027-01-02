@@ -1,4 +1,5 @@
 export type PrintAssignment = "self_user" | "partner_user" | "split5050";
+export type SplitAllocationMode = "split5050" | "all_mine" | "all_partner" | "custom";
 
 export type PrinterState =
   | "disconnected"
@@ -16,6 +17,7 @@ export interface AppSettings {
   default_low_threshold_grams: number;
   sync_lifecycle_with_slicer: boolean;
   active_group_id: string | null;
+  remember_group_key: boolean;
   supabase_url: string;
   supabase_publishable_key: string;
 }
@@ -58,6 +60,8 @@ export interface GroupRecord {
   name: string;
   invite_code: string;
   kdf_salt: string;
+  key_canary: string | null;
+  key_canary_nonce: string | null;
   created_by: string;
   created_at: string;
   encrypted_anycubic_token: string | null;
@@ -100,8 +104,23 @@ export interface Spool {
   source: string;
   low_threshold_grams: number;
   archived: boolean;
+  needs_setup: boolean;
+  partner_reserved_remaining: number | null;
   updated_at: string;
   quotas: SpoolQuota[];
+}
+
+export interface FriendSpoolDebt {
+  spool_id: string;
+  spool_name: string;
+  debtor_user_id: string;
+  creditor_user_id: string;
+  amount_grams: number;
+}
+
+export interface FriendBalanceSummary {
+  net_grams_owed_to_me: number;
+  per_spool_debts: FriendSpoolDebt[];
 }
 
 export interface PrintLogPayload {
@@ -197,6 +216,9 @@ export interface BootstrapSnapshot {
   print_assignment: PrintAssignment;
   pre_print_warnings: PrePrintWarning[];
   low_quota_alerts: LowQuotaAlert[];
+  friend_balance: FriendBalanceSummary;
+  last_auth_error: string | null;
+  autostart_enabled: boolean;
   pending_sync_count: number;
   pending_exit_after_print: boolean;
   hook_command: string;

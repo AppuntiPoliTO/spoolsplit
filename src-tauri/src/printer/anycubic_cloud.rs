@@ -55,6 +55,8 @@ pub struct CloudProjectRecord {
     pub current_layer: u32,
     pub total_layers: u32,
     pub used_grams: f64,
+    #[serde(default)]
+    pub active_slot: Option<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -405,7 +407,7 @@ impl AnycubicCloudClient {
             .await?;
         let mut projects = parse_projects_list(&raw);
 
-        for proj in projects.iter_mut().take(3) {
+        for proj in projects.iter_mut().take(5) {
             if let Ok(detail) = self
                 .get_json_with_auto_refresh(&format!("/v2/project/info?id={}", proj.project_id))
                 .await
@@ -875,6 +877,8 @@ pub fn parse_projects_list(val: &Value) -> Vec<CloudProjectRecord> {
                 extract_u32(item, &["total_layers", "total_layer", "slice_total_layer"]).unwrap_or(0);
             let used_grams =
                 extract_f64(item, &["used_grams", "filament_used_g", "supplies_usage"]).unwrap_or(0.0);
+            let active_slot = extract_u32(item, &["active_slot", "ams_slot", "extruder", "slot_index"])
+                .map(|s| (s as u8).min(3));
 
             Some(CloudProjectRecord {
                 project_id,
@@ -883,6 +887,7 @@ pub fn parse_projects_list(val: &Value) -> Vec<CloudProjectRecord> {
                 current_layer,
                 total_layers,
                 used_grams,
+                active_slot,
             })
         })
         .collect()
@@ -898,6 +903,9 @@ fn enrich_project_detail(proj: &mut CloudProjectRecord, val: &Value) {
     }
     if let Some(g) = extract_f64(data, &["used_grams", "filament_used_g", "supplies_usage"]) {
         proj.used_grams = g;
+    }
+    if let Some(slot) = extract_u32(data, &["active_slot", "ams_slot", "extruder", "slot_index"]) {
+        proj.active_slot = Some((slot as u8).min(3));
     }
     if let Some(st) = data
         .get("print_status")

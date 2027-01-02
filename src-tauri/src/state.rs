@@ -1,9 +1,13 @@
-use crate::core::crypto::{AnycubicTokenSecret, CredentialStore, GroupCipher};
+use crate::core::crypto::{
+    AnycubicTokenSecret, CredentialStore, GroupCipher, SavedSessionCompact,
+};
 use crate::core::gcode_parser::GcodeFilamentMap;
 use crate::core::spool_engine::{
-    check_low_quota_alerts, compute_usage_deductions, default_split_quotas, evaluate_pre_print,
-    reconcile_ace_slots, AceSyncAction, LowQuotaAlert, PrePrintWarning, PrintAssignment,
-    PrintLogPayload, PrintLogStatus, Spool, DEFAULT_ACE_SPOOL_GRAMS, DEFAULT_LOW_THRESHOLD_GRAMS,
+    build_partial_split_quotas, check_low_quota_alerts, compute_friend_balance,
+    compute_usage_deductions, evaluate_pre_print, reconcile_ace_slots, AceSyncAction,
+    FriendBalanceSummary, LowQuotaAlert, PrePrintWarning, PrintAssignment, PrintLogPayload,
+    PrintLogStatus, QuotaInitSpec, SplitAllocationMode, Spool, DEFAULT_ACE_SPOOL_GRAMS,
+    DEFAULT_LOW_THRESHOLD_GRAMS,
 };
 use crate::lifecycle::ipc_server::data_dir;
 use crate::lifecycle::slicer_watcher::{discover_slicer_path, notify_smart_exit_ready};
@@ -15,12 +19,12 @@ use crate::printer::mock::{MockController, MockPrinterClient};
 use crate::printer::{PrinterClient, PrinterState, PrinterTelemetry};
 use crate::supabase_sync::client::{
     ActivePrintClaim, AuthSession, EncryptedLogRow, GroupMemberRecord, GroupRecord,
-    RecordUsageRpcPayload, SupabaseClient, DEFAULT_SUPABASE_PUBLISHABLE_KEY,
-    DEFAULT_SUPABASE_URL,
+    InvalidRefreshTokenError, RecordUsageRpcPayload, SupabaseClient,
+    DEFAULT_SUPABASE_PUBLISHABLE_KEY, DEFAULT_SUPABASE_URL,
 };
 use crate::supabase_sync::offline_queue::OfflineQueue;
 use anyhow::{anyhow, Result};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
@@ -32,6 +36,10 @@ use tokio::sync::{watch, Notify, RwLock};
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub kobra_ip: String,
@@ -41,6 +49,8 @@ pub struct AppSettings {
     pub default_low_threshold_grams: f64,
     pub sync_lifecycle_with_slicer: bool,
     pub active_group_id: Option<Uuid>,
+    #[serde(default = "default_true")]
+    pub remember_group_key: bool,
     pub supabase_url: String,
     pub supabase_publishable_key: String,
 }
@@ -57,6 +67,7 @@ impl Default for AppSettings {
             default_low_threshold_grams: DEFAULT_LOW_THRESHOLD_GRAMS,
             sync_lifecycle_with_slicer: false,
             active_group_id: None,
+            remember_group_key: true,
             supabase_url: DEFAULT_SUPABASE_URL.to_string(),
             supabase_publishable_key: DEFAULT_SUPABASE_PUBLISHABLE_KEY.to_string(),
         }
@@ -99,6 +110,9 @@ pub struct BootstrapSnapshot {
     pub print_assignment: PrintAssignment,
     pub pre_print_warnings: Vec<PrePrintWarning>,
     pub low_quota_alerts: Vec<LowQuotaAlert>,
+    pub friend_balance: FriendBalanceSummary,
+    pub last_auth_error: Option<String>,
+    pub autostart_enabled: bool,
     pub pending_sync_count: usize,
     pub pending_exit_after_print: bool,
     pub hook_command: String,
@@ -106,7 +120,8 @@ pub struct BootstrapSnapshot {
 
 pub struct AppState {
     pub settings: RwLock<AppSettings>,
-    pub session: RwLock<Option<AuthSession>>,
+    pub session: Arc<RwLock<Option<AuthSession>>>,
+    pub last_auth_error: RwLock<Option<String>>,
     pub groups: RwLock<Vec<GroupRecord>>,
     pub active_group: RwLock<Option<GroupRecord>>,
     pub group_members: RwLock<Vec<GroupMemberRecord>>,
@@ -149,17 +164,34 @@ impl AppState {
             Some(settings.supabase_url.clone()),
             Some(settings.supabase_publishable_key.clone()),
         )?;
+        let session_arc = Arc::new(RwLock::new(None));
+        let session_cb_arc = session_arc.clone();
+        supabase.set_session_updated_callback_sync(Arc::new(move |refreshed| {
+            let s_arc = session_cb_arc.clone();
+            Box::pin(async move {
+                let compact = SavedSessionCompact {
+                    refresh_token: refreshed.refresh_token.clone(),
+                    user_id: refreshed.user_id,
+                    email: refreshed.email.clone(),
+                };
+                if let Err(err) = CredentialStore::save_session_compact(&compact) {
+                    error!("Impossibile salvare refresh token ruotato: {err}");
+                }
+                *s_arc.write().await = Some(refreshed);
+            })
+        }));
+
         let offline_queue = OfflineQueue::open_default()?;
         let (telemetry_tx, telemetry_rx) = watch::channel(PrinterTelemetry::default());
         let mock_controller = MockController::new(telemetry_tx.clone());
-        let cached_anycubic = CredentialStore::load_anycubic_token_json()
+        let cached_anycubic = CredentialStore::load_anycubic_token_secret()
             .ok()
-            .flatten()
-            .and_then(|raw| serde_json::from_str::<AnycubicTokenSecret>(&raw).ok());
+            .flatten();
 
         Ok(Self {
             settings: RwLock::new(settings),
-            session: RwLock::new(None),
+            session: session_arc,
+            last_auth_error: RwLock::new(None),
             groups: RwLock::new(Vec::new()),
             active_group: RwLock::new(None),
             group_members: RwLock::new(Vec::new()),
@@ -190,19 +222,182 @@ impl AppState {
         })
     }
 
-    pub async fn restore_saved_session(&self) {
-        if let Ok(Some(json)) = CredentialStore::load_session_json() {
-            if let Ok(sess) = serde_json::from_str::<AuthSession>(&json) {
-                *self.session.write().await = Some(sess.clone());
-                let supa = self.supabase.read().await.clone();
-                supa.set_session(Some(sess)).await;
-                if let Ok(valid) = supa.ensure_valid_jwt().await {
-                    *self.session.write().await = Some(valid.clone());
-                    if let Ok(serialized) = serde_json::to_string(&valid) {
-                        let _ = CredentialStore::save_session_json(&serialized);
-                    }
-                    let _ = self.refresh_groups_and_cache().await;
+    pub async fn clear_authenticated_state(&self, clear_keyring_keys_for_user: Option<Uuid>) {
+        let supa = self.supabase.read().await.clone();
+        supa.set_session(None).await;
+        let prev_groups = self.groups.read().await.clone();
+        *self.session.write().await = None;
+        *self.cipher.write().await = None;
+        *self.anycubic_token.write().await = None;
+        *self.cloud_printers.write().await = Vec::new();
+        *self.active_print_claim.write().await = None;
+        *self.active_group.write().await = None;
+        *self.groups.write().await = Vec::new();
+        *self.group_members.write().await = Vec::new();
+        *self.spools.write().await = Vec::new();
+        *self.logs.write().await = Vec::new();
+        if let Some(uid) = clear_keyring_keys_for_user {
+            for g in &prev_groups {
+                let _ = CredentialStore::clear_group_key(uid, g.id);
+            }
+            if let Ok(cached_groups) = self.offline_queue.load_cached_groups(uid) {
+                for g in cached_groups {
+                    let _ = CredentialStore::clear_group_key(uid, g.id);
                 }
+            }
+        }
+    }
+
+    pub async fn restore_saved_session(&self) {
+        let compact = match CredentialStore::load_session_compact() {
+            Ok(Some(c)) => c,
+            Ok(None) => return,
+            Err(err) => {
+                error!("Errore caricamento sessione salvata ({err}); pulizia credenziale corrotta");
+                let _ = CredentialStore::clear_session();
+                *self.last_auth_error.write().await = Some(
+                    "Sessione salvata non valida o corrotta: effettua nuovamente l'accesso."
+                        .to_string(),
+                );
+                return;
+            }
+        };
+
+        let user_id = compact.user_id;
+        let cached_groups = self.offline_queue.load_cached_groups(user_id).unwrap_or_default();
+        self.restore_from_compact_session(compact, move || {
+            if let Err(clear_err) = CredentialStore::clear_session() {
+                error!("Pulizia sessione invalida fallita: {clear_err}");
+            }
+            let _ = CredentialStore::clear_anycubic_token();
+            for g in cached_groups {
+                let _ = CredentialStore::clear_group_key(user_id, g.id);
+            }
+        })
+        .await;
+    }
+
+    pub async fn restore_from_compact_session<F>(
+        &self,
+        compact: SavedSessionCompact,
+        clear_credentials: F,
+    ) where
+        F: FnOnce(),
+    {
+        let temp_sess = AuthSession {
+            access_token: String::new(),
+            refresh_token: compact.refresh_token.clone(),
+            expires_at: Utc::now() - ChronoDuration::hours(1),
+            user_id: compact.user_id,
+            email: compact.email.clone(),
+        };
+
+        let supa = self.supabase.read().await.clone();
+        supa.set_session(Some(temp_sess.clone())).await;
+
+        match supa.ensure_valid_jwt().await {
+            Ok(valid) => {
+                *self.session.write().await = Some(valid);
+                *self.last_auth_error.write().await = None;
+                let _ = self.refresh_groups_and_cache().await;
+                self.try_auto_unlock_active_group().await;
+            }
+            Err(err) => {
+                if err.downcast_ref::<InvalidRefreshTokenError>().is_some() {
+                    warn!("Sessione Supabase scaduta o revocata al riavvio: {err}");
+                    self.clear_authenticated_state(None).await;
+                    clear_credentials();
+                    *self.last_auth_error.write().await = Some(
+                        "Sessione scaduta o revocata: effettua nuovamente l'accesso.".to_string(),
+                    );
+                } else {
+                    warn!("Rete non raggiungibile al riavvio ({err}); carico cache offline");
+                    *self.session.write().await = Some(temp_sess);
+                    *self.last_auth_error.write().await = None;
+                    self.load_offline_cache_for_user(compact.user_id).await;
+                    self.try_auto_unlock_active_group().await;
+                }
+            }
+        }
+    }
+
+    pub async fn load_offline_cache_for_user(&self, user_id: Uuid) {
+        if let Ok(groups) = self.offline_queue.load_cached_groups(user_id) {
+            if !groups.is_empty() {
+                *self.groups.write().await = groups.clone();
+                let preferred_id = self.settings.read().await.active_group_id;
+                let selected = preferred_id
+                    .and_then(|id| groups.iter().find(|g| g.id == id).cloned())
+                    .or_else(|| groups.first().cloned());
+
+                if let Some(group) = selected {
+                    *self.active_group.write().await = Some(group.clone());
+                    if let Ok(members) = self.offline_queue.load_cached_group_members(group.id) {
+                        *self.group_members.write().await = members;
+                    }
+                    if let Ok(mut spools) = self.offline_queue.load_cached_spools(group.id) {
+                        self.apply_pending_deductions_locally(&mut spools);
+                        *self.spools.write().await = spools;
+                    }
+                    if let Ok(logs) = self.offline_queue.load_cached_logs(group.id) {
+                        self.rebuild_decrypted_logs(&logs).await;
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_pending_deductions_locally(&self, spools: &mut [Spool]) {
+        if let Ok(pending) = self.offline_queue.list_pending() {
+            for op in pending {
+                for s in spools.iter_mut() {
+                    if s.id == op.payload.p_spool_id {
+                        for d in &op.payload.p_deductions {
+                            if let Some(q) = s.quotas.iter_mut().find(|q| q.user_id == d.user_id) {
+                                q.remaining_grams -= d.grams;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub async fn try_auto_unlock_active_group(&self) {
+        if !self.settings.read().await.remember_group_key {
+            return;
+        }
+        if self.cipher.read().await.is_some() {
+            return;
+        }
+        let Some(sess) = self.session.read().await.clone() else {
+            return;
+        };
+        let Some(group) = self.active_group.read().await.clone() else {
+            return;
+        };
+        let Ok(Some(key_b64)) = CredentialStore::load_group_key(sess.user_id, group.id) else {
+            return;
+        };
+        let Ok(cipher) = GroupCipher::from_key_b64(&key_b64) else {
+            let _ = CredentialStore::clear_group_key(sess.user_id, group.id);
+            return;
+        };
+        if let (Some(canary), Some(nonce)) =
+            (group.key_canary.as_deref(), group.key_canary_nonce.as_deref())
+        {
+            if cipher.verify_canary(group.id, canary, nonce).is_err() {
+                warn!("Chiave salvata non corrisponde al canary del gruppo: rimozione");
+                let _ = CredentialStore::clear_group_key(sess.user_id, group.id);
+                return;
+            }
+        }
+
+        *self.cipher.write().await = Some(cipher);
+        self.try_decrypt_and_apply_group_token(&group).await;
+        if let Ok(cached_logs) = self.offline_queue.load_cached_logs(group.id) {
+            if !cached_logs.is_empty() {
+                self.rebuild_decrypted_logs(&cached_logs).await;
             }
         }
     }
@@ -232,8 +427,8 @@ impl AppState {
                 Box::pin(async move {
                     let st = h.state::<AppState>();
                     *st.anycubic_token.write().await = Some(refreshed.clone());
-                    if let Ok(json) = serde_json::to_string(&refreshed) {
-                        let _ = CredentialStore::save_anycubic_token_json(&json);
+                    if let Err(err) = CredentialStore::save_anycubic_token_secret(&refreshed) {
+                        error!("Salvataggio token Anycubic aggiornato fallito: {err}");
                     }
                     let group_opt = st.active_group.read().await.clone();
                     let cipher_opt = st.cipher.read().await.clone();
@@ -299,6 +494,9 @@ impl AppState {
         let supa = self.supabase.read().await.clone();
         let groups = supa.fetch_user_groups().await?;
         *self.groups.write().await = groups.clone();
+        if let Some(sess) = self.session.read().await.clone() {
+            let _ = self.offline_queue.save_cached_groups(sess.user_id, &groups);
+        }
 
         let preferred_id = self.settings.read().await.active_group_id;
         let selected = preferred_id
@@ -311,8 +509,14 @@ impl AppState {
             let _ = self.persist_settings().await;
 
             // Load cached data immediately for offline resilience
-            if let Ok(cached_spools) = self.offline_queue.load_cached_spools(group.id) {
+            if let Ok(cached_members) = self.offline_queue.load_cached_group_members(group.id) {
+                if !cached_members.is_empty() {
+                    *self.group_members.write().await = cached_members;
+                }
+            }
+            if let Ok(mut cached_spools) = self.offline_queue.load_cached_spools(group.id) {
                 if !cached_spools.is_empty() {
+                    self.apply_pending_deductions_locally(&mut cached_spools);
                     *self.spools.write().await = cached_spools;
                 }
             }
@@ -321,6 +525,7 @@ impl AppState {
                     self.rebuild_decrypted_logs(&cached_logs).await;
                 }
             }
+            self.try_auto_unlock_active_group().await;
             let _ = self.sync_from_remote(group.id).await;
         }
         Ok(())
@@ -332,6 +537,9 @@ impl AppState {
         // Refresh group metadata (includes shared E2EE Anycubic token & selected printer)
         if let Ok(groups) = supa.fetch_user_groups().await {
             *self.groups.write().await = groups.clone();
+            if let Some(sess) = self.session.read().await.clone() {
+                let _ = self.offline_queue.save_cached_groups(sess.user_id, &groups);
+            }
             if let Some(updated_group) = groups.into_iter().find(|g| g.id == group_id) {
                 *self.active_group.write().await = Some(updated_group.clone());
                 self.try_decrypt_and_apply_group_token(&updated_group).await;
@@ -339,24 +547,15 @@ impl AppState {
         }
 
         let members = supa.fetch_group_members(group_id).await?;
+        let _ = self
+            .offline_queue
+            .save_cached_group_members(group_id, &members);
         *self.group_members.write().await = members.clone();
 
         let mut spools = supa.fetch_spools_with_quotas(group_id, &members).await?;
 
         // Apply any still-pending offline deductions locally so UI never flickers stale totals
-        if let Ok(pending) = self.offline_queue.list_pending() {
-            for op in pending {
-                for s in &mut spools {
-                    if s.id == op.payload.p_spool_id {
-                        for d in &op.payload.p_deductions {
-                            if let Some(q) = s.quotas.iter_mut().find(|q| q.user_id == d.user_id) {
-                                q.remaining_grams -= d.grams;
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        self.apply_pending_deductions_locally(&mut spools);
 
         let _ = self.offline_queue.save_cached_spools(group_id, &spools);
         *self.spools.write().await = spools;
@@ -374,6 +573,7 @@ impl AppState {
 
         // Best-effort reconciliation of completed/cancelled Cloud projects missed while PC was off
         self.reconcile_recent_cloud_projects(&encrypted_logs).await;
+        let _ = self.recompute_pre_print_warnings().await;
 
         Ok(())
     }
@@ -397,8 +597,8 @@ impl AppState {
             let changed = self.anycubic_token.read().await.as_ref() != Some(&secret);
             if changed {
                 *self.anycubic_token.write().await = Some(secret.clone());
-                if let Ok(json) = serde_json::to_string(&secret) {
-                    let _ = CredentialStore::save_anycubic_token_json(&json);
+                if let Err(err) = CredentialStore::save_anycubic_token_secret(&secret) {
+                    error!("Salvataggio token Anycubic condiviso fallito: {err}");
                 }
                 if let Some(app) = self.app_handle_slot.read().await.clone() {
                     if !self.settings.read().await.use_mock_printer {
@@ -452,18 +652,28 @@ impl AppState {
             return;
         }
 
-        // Only reconcile the most recent finished/cancelled project if not already logged
+        let pending_cloud_ids: std::collections::HashSet<String> = self
+            .offline_queue
+            .list_pending()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|p| p.payload.p_cloud_project_id)
+            .collect();
+        let active_claim = self.active_print_claim.read().await.clone();
+
+        // Reconcile up to the last 5 finished/cancelled Cloud projects not yet logged
         for proj in projects
             .into_iter()
             .filter(|p| matches!(p.state, PrinterState::Completed | PrinterState::Cancelled))
-            .take(1)
+            .take(5)
         {
             if proj.used_grams <= 0.05 {
                 continue;
             }
             let already_logged = existing_logs
                 .iter()
-                .any(|l| l.cloud_project_id.as_deref() == Some(proj.project_id.as_str()));
+                .any(|l| l.cloud_project_id.as_deref() == Some(proj.project_id.as_str()))
+                || pending_cloud_ids.contains(&proj.project_id);
             if already_logged {
                 continue;
             }
@@ -472,7 +682,30 @@ impl AppState {
             } else {
                 PrintLogStatus::Completed
             };
-            let assignment = *self.print_assignment.read().await;
+
+            let matching_claim = active_claim
+                .as_ref()
+                .filter(|c| c.cloud_project_id.as_deref() == Some(proj.project_id.as_str()));
+
+            let assignment = if let Some(claim) = matching_claim {
+                if claim.split_mode == "shared_50_50" {
+                    PrintAssignment::Split5050
+                } else if claim.claimed_by_user_id == sess.user_id {
+                    PrintAssignment::SelfUser
+                } else {
+                    PrintAssignment::PartnerUser
+                }
+            } else {
+                *self.print_assignment.read().await
+            };
+
+            let claimed_slot_0based = matching_claim
+                .and_then(|c| c.spool_id)
+                .and_then(|sid| spools.iter().find(|s| s.id == sid && !s.archived))
+                .and_then(|s| s.ace_slot)
+                .map(|s| s.saturating_sub(1));
+            let target_slot_0based = claimed_slot_0based.or(proj.active_slot).unwrap_or(0);
+
             let members = self.group_members.read().await.clone();
             let partner_uid = members
                 .iter()
@@ -489,7 +722,7 @@ impl AppState {
                     None
                 },
                 proj.used_grams,
-                0,
+                target_slot_0based,
                 assignment,
                 sess.user_id,
                 partner_uid,
@@ -903,10 +1136,17 @@ impl AppState {
                     color_hex,
                     sku,
                 } => {
-                    let quotas = default_quotas_for_group(
+                    let partner_uid = members
+                        .iter()
+                        .find(|m| m.user_id != sess.user_id)
+                        .map(|m| m.user_id);
+                    let (quotas, partner_reserved) = build_partial_split_quotas(
                         DEFAULT_ACE_SPOOL_GRAMS,
+                        DEFAULT_ACE_SPOOL_GRAMS,
+                        SplitAllocationMode::Split5050,
+                        None,
                         sess.user_id,
-                        &members,
+                        partner_uid,
                     );
                     supa.create_spool_with_quotas(
                         *group_id,
@@ -916,9 +1156,11 @@ impl AppState {
                         DEFAULT_ACE_SPOOL_GRAMS,
                         Some(slot_index),
                         low_thr,
-                        quotas,
+                        &quotas,
                         sku.as_deref(),
                         "ace_auto",
+                        true,
+                        partner_reserved,
                     )
                     .await?;
                 }
@@ -1123,6 +1365,18 @@ impl AppState {
             .as_ref()
             .map(|s| check_low_quota_alerts(&spools, s.user_id))
             .unwrap_or_default();
+        let friend_balance = session
+            .as_ref()
+            .map(|s| {
+                let partner_uid = group_members
+                    .iter()
+                    .find(|m| m.user_id != s.user_id)
+                    .map(|m| m.user_id);
+                compute_friend_balance(&spools, s.user_id, partner_uid)
+            })
+            .unwrap_or_default();
+        let last_auth_error = self.last_auth_error.read().await.clone();
+        let autostart_enabled = is_autostart_enabled();
         let pending_sync_count = self.offline_queue.pending_count().unwrap_or(0);
         let pending_exit_after_print = self.pending_exit_after_print.load(Ordering::SeqCst);
 
@@ -1152,6 +1406,9 @@ impl AppState {
             print_assignment,
             pre_print_warnings,
             low_quota_alerts,
+            friend_balance,
+            last_auth_error,
+            autostart_enabled,
             pending_sync_count,
             pending_exit_after_print,
             hook_command: format!("\"{}\"", hook_exe.display()),
@@ -1159,22 +1416,77 @@ impl AppState {
     }
 
     pub fn spawn_background_loops(&self, app: AppHandle) {
-        // 1. Offline queue background sync loop
+        // 1. Offline queue sync + session recovery + periodic 45s remote pull loop
         let app_sync = app.clone();
         let notify = self.sync_notify.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(20));
+            let mut last_remote_pull = std::time::Instant::now();
             loop {
                 tokio::select! {
                     _ = interval.tick() => {}
                     _ = notify.notified() => {}
                 }
                 let state = app_sync.state::<AppState>();
-                if let Err(err) = state.flush_offline_queue_once().await {
-                    warn!("Sync periodica offline queue fallita: {err}");
+                let mut should_emit = false;
+
+                if let Some(sess_curr) = state.session.read().await.clone() {
+                    let supa = state.supabase.read().await.clone();
+                    let needs_jwt_refresh = supa
+                        .get_session()
+                        .await
+                        .map(|s| s.expires_at <= Utc::now() + ChronoDuration::seconds(60))
+                        .unwrap_or(false);
+                    let missing_groups = state.groups.read().await.is_empty();
+
+                    if needs_jwt_refresh || missing_groups {
+                        match supa.ensure_valid_jwt().await {
+                            Ok(_) => {
+                                let _ = state.refresh_groups_and_cache().await;
+                                state.try_auto_unlock_active_group().await;
+                                should_emit = true;
+                            }
+                            Err(err) => {
+                                if err.downcast_ref::<InvalidRefreshTokenError>().is_some() {
+                                    state.clear_authenticated_state(Some(sess_curr.user_id)).await;
+                                    let _ = CredentialStore::clear_session();
+                                    let _ = CredentialStore::clear_anycubic_token();
+                                    *state.last_auth_error.write().await = Some(
+                                        "Sessione scaduta o revocata: effettua nuovamente l'accesso."
+                                            .to_string(),
+                                    );
+                                    should_emit = true;
+                                }
+                            }
+                        }
+                    }
                 }
-                let snap = state.snapshot().await;
-                let _ = app_sync.emit("state:updated", &snap);
+
+                let pending_before = state.offline_queue.pending_count().unwrap_or(0);
+                if pending_before > 0 {
+                    if let Err(err) = state.flush_offline_queue_once().await {
+                        warn!("Sync periodica offline queue fallita: {err}");
+                    } else {
+                        should_emit = true;
+                    }
+                }
+
+                if last_remote_pull.elapsed() >= std::time::Duration::from_secs(45) {
+                    last_remote_pull = std::time::Instant::now();
+                    if state.session.read().await.is_some() && state.cipher.read().await.is_some()
+                    {
+                        if let Some(group) = state.active_group.read().await.clone() {
+                            if state.sync_from_remote(group.id).await.is_ok() {
+                                should_emit = true;
+                            }
+                        }
+                    }
+                }
+
+                if should_emit {
+                    let snap = state.snapshot().await;
+                    let _ = app_sync.emit("state:updated", &snap);
+                }
             }
         });
 
@@ -1207,7 +1519,299 @@ pub fn default_quotas_for_group(
     total_grams: f64,
     my_uid: Uuid,
     members: &[GroupMemberRecord],
-) -> Vec<(Uuid, f64)> {
+) -> Vec<QuotaInitSpec> {
     let partner_uid = members.iter().find(|m| m.user_id != my_uid).map(|m| m.user_id);
-    default_split_quotas(total_grams, my_uid, partner_uid)
+    build_partial_split_quotas(
+        total_grams,
+        total_grams,
+        SplitAllocationMode::Split5050,
+        None,
+        my_uid,
+        partner_uid,
+    )
+    .0
+}
+
+pub fn is_autostart_enabled() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let out = std::process::Command::new("reg")
+            .args([
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "SpoolSplit",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        matches!(out, Ok(o) if o.status.success())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+pub fn set_autostart_enabled(enabled: bool) -> Result<bool> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if enabled {
+            let exe = std::env::current_exe()?;
+            let val = format!("\"{}\" --autostart", exe.display());
+            let out = std::process::Command::new("reg")
+                .args([
+                    "add",
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                    "/v",
+                    "SpoolSplit",
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    &val,
+                    "/f",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()?;
+            if !out.status.success() {
+                return Err(anyhow!(
+                    "Impossibile attivare avvio automatico: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                ));
+            }
+            Ok(true)
+        } else {
+            let out = std::process::Command::new("reg")
+                .args([
+                    "delete",
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                    "/v",
+                    "SpoolSplit",
+                    "/f",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()?;
+            if !out.status.success() && is_autostart_enabled() {
+                return Err(anyhow!(
+                    "Impossibile disattivare avvio automatico: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                ));
+            }
+            Ok(false)
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = enabled;
+        Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::spool_engine::SpoolQuota;
+
+    fn test_state(base_url: String, db_path: &std::path::Path) -> AppState {
+        let settings = AppSettings {
+            remember_group_key: false, // never touch OS keyring during tests
+            ..Default::default()
+        };
+        let supabase = SupabaseClient::new(Some(base_url), None).unwrap();
+        let offline_queue = OfflineQueue::open_at(db_path).unwrap();
+        let (telemetry_tx, telemetry_rx) = watch::channel(PrinterTelemetry::default());
+        let mock_controller = MockController::new(telemetry_tx.clone());
+
+        AppState {
+            settings: RwLock::new(settings),
+            session: Arc::new(RwLock::new(None)),
+            last_auth_error: RwLock::new(None),
+            groups: RwLock::new(Vec::new()),
+            active_group: RwLock::new(None),
+            group_members: RwLock::new(Vec::new()),
+            cipher: RwLock::new(None),
+            anycubic_token: RwLock::new(None),
+            cloud_printers: RwLock::new(Vec::new()),
+            active_print_claim: RwLock::new(None),
+            spools: RwLock::new(Vec::new()),
+            logs: RwLock::new(Vec::new()),
+            active_gcode_map: RwLock::new(None),
+            print_assignment: RwLock::new(PrintAssignment::SelfUser),
+            pre_print_warnings: RwLock::new(Vec::new()),
+            telemetry_tx,
+            telemetry_rx,
+            mock_controller,
+            supabase: RwLock::new(supabase),
+            offline_queue,
+            trace_enabled: Arc::new(AtomicBool::new(false)),
+            trace_buffer: Arc::new(RwLock::new(VecDeque::with_capacity(8))),
+            linked_slicer_pid: None,
+            printer_task_shutdown: RwLock::new(None),
+            sync_notify: Arc::new(Notify::new()),
+            pending_exit_after_print: AtomicBool::new(false),
+            recorded_job_signature: RwLock::new(None),
+            app_handle_slot: RwLock::new(None),
+            last_live_telemetry_push: RwLock::new(None),
+            last_ace_snapshot: RwLock::new(None),
+        }
+    }
+
+    #[tokio::test]
+    async fn revoked_refresh_token_clears_zombie_session_and_sets_auth_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = socket.read(&mut buf).await;
+                let body = r#"{"error":"invalid_grant"}"#;
+                let resp = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let tmp = std::env::temp_dir().join(format!("spoolsplit_zombie_{}.db", Uuid::new_v4()));
+        let state = test_state(format!("http://{addr}"), &tmp);
+        let cleared = Arc::new(AtomicBool::new(false));
+        let cleared_ref = cleared.clone();
+
+        state
+            .restore_from_compact_session(
+                SavedSessionCompact {
+                    refresh_token: "revoked_tok".to_string(),
+                    user_id: Uuid::new_v4(),
+                    email: "marco@example.com".to_string(),
+                },
+                move || {
+                    cleared_ref.store(true, Ordering::SeqCst);
+                },
+            )
+            .await;
+
+        assert!(cleared.load(Ordering::SeqCst));
+        assert!(state.session.read().await.is_none());
+        assert!(state.cipher.read().await.is_none());
+        assert!(state.active_group.read().await.is_none());
+        assert!(state.groups.read().await.is_empty());
+        assert!(state.spools.read().await.is_empty());
+        assert!(state.last_auth_error.read().await.is_some());
+        let _ = std::fs::remove_file(tmp);
+    }
+
+    #[tokio::test]
+    async fn offline_restart_loads_cached_groups_members_and_spools_without_clearing_session() {
+        let tmp = std::env::temp_dir().join(format!("spoolsplit_offline_{}.db", Uuid::new_v4()));
+        // Bind and immediately drop listener so port refuses connections (simulating offline)
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let user_id = Uuid::new_v4();
+        let group_id = Uuid::new_v4();
+        let spool_id = Uuid::new_v4();
+        let state = test_state(format!("http://{addr}"), &tmp);
+
+        state
+            .offline_queue
+            .save_cached_groups(
+                user_id,
+                &[GroupRecord {
+                    id: group_id,
+                    name: "Kobra Offline".to_string(),
+                    invite_code: "OFF12345".to_string(),
+                    kdf_salt: "c3Bvb2xzcGxpdHNhbHQxNg==".to_string(),
+                    key_canary: None,
+                    key_canary_nonce: None,
+                    created_by: user_id,
+                    created_at: Utc::now(),
+                    encrypted_anycubic_token: None,
+                    anycubic_token_nonce: None,
+                    anycubic_token_updated_at: None,
+                    selected_printer_id: None,
+                    connected_printer_name: None,
+                    connected_printer_online: false,
+                    ace_slots_snapshot: vec![],
+                }],
+            )
+            .unwrap();
+        state
+            .offline_queue
+            .save_cached_group_members(
+                group_id,
+                &[GroupMemberRecord {
+                    group_id,
+                    user_id,
+                    display_name: "Marco".to_string(),
+                    role: "owner".to_string(),
+                    joined_at: Utc::now(),
+                }],
+            )
+            .unwrap();
+        state
+            .offline_queue
+            .save_cached_spools(
+                group_id,
+                &[Spool {
+                    id: spool_id,
+                    group_id,
+                    name: "PLA Bianco".to_string(),
+                    material: "PLA".to_string(),
+                    color_hex: "#FFFFFF".to_string(),
+                    initial_total_grams: 1000.0,
+                    ace_slot: Some(1),
+                    last_ace_slot: Some(1),
+                    ace_sku: None,
+                    source: "manual".to_string(),
+                    low_threshold_grams: 50.0,
+                    archived: false,
+                    needs_setup: false,
+                    partner_reserved_remaining: Some(0.0),
+                    updated_at: Utc::now(),
+                    quotas: vec![SpoolQuota {
+                        id: Uuid::new_v4(),
+                        spool_id,
+                        user_id,
+                        display_name: "Marco".to_string(),
+                        initial_grams: 500.0,
+                        remaining_grams: 450.0,
+                        updated_at: Utc::now(),
+                    }],
+                }],
+            )
+            .unwrap();
+
+        let cleared = Arc::new(AtomicBool::new(false));
+        let cleared_ref = cleared.clone();
+        state
+            .restore_from_compact_session(
+                SavedSessionCompact {
+                    refresh_token: "offline_tok".to_string(),
+                    user_id,
+                    email: "marco@example.com".to_string(),
+                },
+                move || {
+                    cleared_ref.store(true, Ordering::SeqCst);
+                },
+            )
+            .await;
+
+        assert!(!cleared.load(Ordering::SeqCst));
+        assert!(state.session.read().await.is_some());
+        assert!(state.last_auth_error.read().await.is_none());
+        assert_eq!(state.groups.read().await.len(), 1);
+        assert_eq!(state.active_group.read().await.as_ref().unwrap().id, group_id);
+        assert_eq!(state.spools.read().await.len(), 1);
+        assert_eq!(state.spools.read().await[0].name, "PLA Bianco");
+        let _ = std::fs::remove_file(tmp);
+    }
 }

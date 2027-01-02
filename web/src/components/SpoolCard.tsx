@@ -3,7 +3,9 @@ import {
   AlertCircle,
   Archive,
   ArrowUpFromLine,
+  CheckCircle2,
   PackageOpen,
+  Scale,
   SlidersHorizontal,
 } from "lucide-react";
 import { animate } from "animejs";
@@ -12,12 +14,15 @@ import { animateScaleX, prefersReducedMotion } from "../lib/motion";
 import { AnimatedGrams } from "./AnimatedGrams";
 import { SpoolDial } from "./SpoolDial";
 
+export type WebSpoolActionTab = "new_spool" | "calibrate" | "edit" | "adjust";
+
 interface SpoolCardProps {
   spool: SpoolRow;
   members: GroupMember[];
   myUserId: string;
   isPrintingSlot?: boolean;
-  onQuickAdjust: (spool: SpoolRow) => void;
+  onOpenModal: (spool: SpoolRow, tab: WebSpoolActionTab) => void;
+  onQuickConfirmNew: (spool: SpoolRow) => Promise<void>;
   onMoveSlot: (spoolId: string, newAceSlot: number | null) => Promise<void>;
   onArchive: (spoolId: string) => Promise<void>;
 }
@@ -27,7 +32,8 @@ export function SpoolCard({
   members,
   myUserId,
   isPrintingSlot = false,
-  onQuickAdjust,
+  onOpenModal,
+  onQuickConfirmNew,
   onMoveSlot,
   onArchive,
 }: SpoolCardProps) {
@@ -70,6 +76,8 @@ export function SpoolCard({
     totalInitial > 0 ? Math.max(0, Math.min(100, (totalRemaining / totalInitial) * 100)) : 0;
 
   const threshold = Number(spool.low_threshold_grams ?? 50);
+  const myHasDebt = myQuota !== undefined && myRemaining < -0.01;
+  const partnerHasDebt = partnerQuota !== undefined && partnerRemaining < -0.01;
   const isCritical = myQuota !== undefined && myRemaining <= threshold;
   const isWarning = !isCritical && myQuota !== undefined && myRemaining < 100;
 
@@ -97,9 +105,9 @@ export function SpoolCard({
     return () => clearTimeout(t);
   }, [confirmArchive]);
 
-  const borderClass = isCritical
+  const borderClass = isCritical || myHasDebt || partnerHasDebt
     ? "border-[#F04438]/65"
-    : isWarning
+    : spool.needs_setup || isWarning
       ? "border-[#E0A44B]/60"
       : "border-[#2E2A26]";
 
@@ -144,14 +152,49 @@ export function SpoolCard({
 
         <button
           type="button"
-          onClick={() => onQuickAdjust(spool)}
+          onClick={() => onOpenModal(spool, spool.needs_setup ? "calibrate" : "edit")}
           className="tactile-btn p-1.5 rounded-lg bg-[#11100F] hover:bg-[#2A2521] border border-[#2E2A26] text-[#A8A095] hover:text-[#F3EFEA] shrink-0 cursor-pointer"
-          title="Rettifica manuale grammi"
-          aria-label={`Rettifica ${spool.name}`}
+          title="Calibra, modifica o rettifica grammi"
+          aria-label={`Modifica ${spool.name}`}
         >
           <SlidersHorizontal className="w-3.5 h-3.5" />
         </button>
       </div>
+
+      {spool.needs_setup && (
+        <div className="rounded-xl border border-[#E0A44B]/50 bg-[#E0A44B]/10 p-2.5 space-y-2 text-xs">
+          <div className="flex items-center gap-1.5 text-[#F2C374] font-medium">
+            <Scale className="w-3.5 h-3.5 shrink-0" />
+            <span>Da calibrare — Setup iniziale</span>
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={async () => {
+                setBusy(true);
+                try {
+                  await onQuickConfirmNew(spool);
+                } finally {
+                  setBusy(false);
+                }
+              }}
+              className="tactile-btn inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#34D399]/18 hover:bg-[#34D399]/28 border border-[#34D399]/40 text-[#6EE7B7] font-medium disabled:opacity-50 cursor-pointer"
+            >
+              <CheckCircle2 className="w-3 h-3" />
+              È nuova ({totalInitial.toFixed(0)}g · {(totalInitial / 2).toFixed(0)}/
+              {(totalInitial / 2).toFixed(0)})
+            </button>
+            <button
+              type="button"
+              onClick={() => onOpenModal(spool, "calibrate")}
+              className="tactile-btn px-2.5 py-1 rounded-lg bg-[#FF5C1B] hover:bg-[#E54D10] text-[#11100F] font-semibold cursor-pointer"
+            >
+              Imposta peso reale / Parziale
+            </button>
+          </div>
+        </div>
+      )}
 
       {isCritical && (
         <span
@@ -192,8 +235,8 @@ export function SpoolCard({
                 </span>
                 <span
                   className={`font-mono tabular-nums font-semibold shrink-0 ${
-                    isCritical
-                      ? "text-[#FCA5A5]"
+                    myHasDebt || isCritical
+                      ? "text-[#F04438]"
                       : isWarning
                         ? "text-[#F2C374]"
                         : "text-[#F3EFEA]"
@@ -205,6 +248,11 @@ export function SpoolCard({
                   </span>
                 </span>
               </div>
+              {myHasDebt && (
+                <p className="text-[11px] font-mono text-[#F04438] tabular-nums">
+                  Debito quota: {myRemaining.toFixed(1)}g
+                </p>
+              )}
               <div className="h-2 w-full rounded-full bg-[#0C0B0A] overflow-hidden border border-[#2E2A26]">
                 <div
                   ref={myBarRef}
@@ -228,11 +276,20 @@ export function SpoolCard({
             <div className="space-y-1">
               <div className="flex items-center justify-between gap-1 text-xs">
                 <span className="text-[#A8A095] truncate">{partnerName}</span>
-                <span className="font-mono tabular-nums text-[#E6DFD6] shrink-0">
+                <span
+                  className={`font-mono tabular-nums shrink-0 ${
+                    partnerHasDebt ? "text-[#F04438] font-semibold" : "text-[#E6DFD6]"
+                  }`}
+                >
                   <AnimatedGrams value={partnerRemaining} decimals={1} />{" "}
                   <span className="text-[#A8A095]">/{partnerInitial.toFixed(0)}</span>
                 </span>
               </div>
+              {partnerHasDebt && (
+                <p className="text-[11px] font-mono text-[#F04438] tabular-nums">
+                  Debito quota: {partnerRemaining.toFixed(1)}g
+                </p>
+              )}
               <div className="h-2 w-full rounded-full bg-[#0C0B0A] overflow-hidden border border-[#2E2A26]">
                 <div
                   ref={partnerBarRef}

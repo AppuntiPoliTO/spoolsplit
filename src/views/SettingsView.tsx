@@ -7,10 +7,14 @@ import {
   Copy,
   Eye,
   EyeOff,
+  Lock,
+  LogOut,
   Play,
   RefreshCw,
   ShieldCheck,
   Terminal,
+  UserPlus,
+  Users,
 } from "lucide-react";
 import type { AppSettings, BootstrapSnapshot, CloudDiagnosticReport } from "../types";
 import { api } from "../lib/tauri";
@@ -36,6 +40,16 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
   const [saving, setSaving] = useState(false);
   const [testResult, setTestResult] = useState<string | null>(null);
   const [copiedHook, setCopiedHook] = useState(false);
+  const [copiedInvite, setCopiedInvite] = useState(false);
+  const [groupBusy, setGroupBusy] = useState(false);
+  const [groupNotice, setGroupNotice] = useState<string | null>(null);
+  const [showOtherGroupForm, setShowOtherGroupForm] = useState(false);
+  const [otherGroupMode, setOtherGroupMode] = useState<"create" | "join">("create");
+  const [otherGroupName, setOtherGroupName] = useState("");
+  const [otherInviteCode, setOtherInviteCode] = useState("");
+  const [otherDisplayName, setOtherDisplayName] = useState("");
+  const [otherPassphrase, setOtherPassphrase] = useState("");
+  const [autostartBusy, setAutostartBusy] = useState(false);
 
   useEffect(() => {
     setForm(snapshot.settings);
@@ -130,8 +144,258 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
     setTimeout(() => setCopiedDump(false), 1800);
   };
 
+  const handleCopyInvite = async () => {
+    if (!snapshot.active_group) return;
+    await navigator.clipboard.writeText(snapshot.active_group.invite_code);
+    setCopiedInvite(true);
+    setTimeout(() => setCopiedInvite(false), 1800);
+  };
+
+  const handleOtherGroupSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    setGroupBusy(true);
+    setGroupNotice(null);
+    try {
+      const snap =
+        otherGroupMode === "create"
+          ? await api.createGroup(
+              otherGroupName,
+              otherDisplayName,
+              otherPassphrase,
+              form.remember_group_key,
+            )
+          : await api.joinGroup(
+              otherInviteCode,
+              otherDisplayName,
+              otherPassphrase,
+              form.remember_group_key,
+            );
+      onUpdated(snap);
+      setOtherGroupName("");
+      setOtherInviteCode("");
+      setOtherDisplayName("");
+      setOtherPassphrase("");
+      setShowOtherGroupForm(false);
+      setGroupNotice("Gruppo attivato.");
+    } catch (err) {
+      setGroupNotice(`Errore: ${String(err)}`);
+    } finally {
+      setGroupBusy(false);
+    }
+  };
+
   return (
     <div className="space-y-4 text-xs">
+      {/* Group & Account Management */}
+      <section className="rounded-2xl border border-[#2E2A26] bg-[#181614] p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="min-w-0">
+            <h2 className="text-sm font-semibold text-[#F3EFEA] flex items-center gap-2">
+              <Users className="w-4 h-4 text-[#FF5C1B]" />
+              Gruppo e Account
+            </h2>
+            {snapshot.session_email && (
+              <p className="text-[11px] text-[#A8A095] mt-0.5 truncate">
+                {snapshot.session_email}
+              </p>
+            )}
+          </div>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              disabled={groupBusy}
+              onClick={async () => onUpdated(await api.lockGroup())}
+              className="tactile-btn inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#0C0B0A] hover:bg-[#1E1B18] border border-[#2E2A26] text-[#E6DFD6] cursor-pointer"
+              title="Blocca la chiave E2EE su questo PC"
+            >
+              <Lock className="w-3.5 h-3.5 text-[#E0A44B]" />
+              Blocca chiave
+            </button>
+            <button
+              type="button"
+              disabled={groupBusy}
+              onClick={async () => onUpdated(await api.authSignOut())}
+              className="tactile-btn inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#F04438]/12 hover:bg-[#F04438]/22 border border-[#F04438]/40 text-[#FCA5A5] cursor-pointer"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              Esci
+            </button>
+          </div>
+        </div>
+
+        {snapshot.active_group && (
+          <div className="rounded-xl border border-[#2E2A26] bg-[#0C0B0A] p-3 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <span className="text-[11px] text-[#A8A095] block">Gruppo attivo</span>
+                <span className="text-sm font-semibold text-[#F3EFEA]">
+                  {snapshot.active_group.name}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={handleCopyInvite}
+                className="tactile-btn inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#181614] hover:bg-[#1E1B18] border border-[#2E2A26] font-mono text-[11px] text-[#E6DFD6] cursor-pointer"
+              >
+                {copiedInvite ? (
+                  <Check className="w-3 h-3 text-[#34D399]" />
+                ) : (
+                  <Copy className="w-3 h-3 text-[#5BC0EB]" />
+                )}
+                {copiedInvite ? "Copiato" : `Invito: ${snapshot.active_group.invite_code}`}
+              </button>
+            </div>
+
+            {snapshot.groups.length > 1 && (
+              <label className="block space-y-1">
+                <span className="text-[11px] text-[#A8A095]">Cambia gruppo attivo</span>
+                <select
+                  value={snapshot.active_group.id}
+                  onChange={async (e) => {
+                    setGroupBusy(true);
+                    setGroupNotice(null);
+                    try {
+                      onUpdated(await api.switchGroup(e.target.value));
+                    } catch (err) {
+                      setGroupNotice(`Errore cambio gruppo: ${String(err)}`);
+                    } finally {
+                      setGroupBusy(false);
+                    }
+                  }}
+                  className="w-full rounded-lg bg-[#181614] border border-[#2E2A26] px-2.5 py-1.5 text-[#F3EFEA]"
+                >
+                  {snapshot.groups.map((g) => (
+                    <option key={g.id} value={g.id}>
+                      {g.name} ({g.invite_code})
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+
+            <div className="space-y-1">
+              <span className="text-[11px] text-[#A8A095] block">
+                Membri ({snapshot.group_members.length})
+              </span>
+              <div className="flex flex-wrap gap-1.5">
+                {snapshot.group_members.map((m) => (
+                  <span
+                    key={m.user_id}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#181614] border border-[#2E2A26] text-[11px] text-[#E6DFD6]"
+                  >
+                    <span>{m.display_name}</span>
+                    <span className="text-[10px] font-mono uppercase text-[#A8A095]">
+                      {m.role === "owner" ? "Owner" : "Membro"}
+                    </span>
+                  </span>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+
+        <div>
+          <button
+            type="button"
+            onClick={() => setShowOtherGroupForm((v) => !v)}
+            className="tactile-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#1E1B18] hover:bg-[#26221E] border border-[#2E2A26] text-[#E6DFD6] cursor-pointer"
+          >
+            <UserPlus className="w-3.5 h-3.5 text-[#FF5C1B]" />
+            Crea o Unisciti a un altro gruppo
+          </button>
+
+          {showOtherGroupForm && (
+            <form
+              onSubmit={handleOtherGroupSubmit}
+              className="mt-2.5 rounded-xl border border-[#2E2A26] bg-[#0C0B0A] p-3 space-y-2.5"
+            >
+              <div className="grid grid-cols-2 rounded-lg bg-[#181614] p-0.5 border border-[#2E2A26]">
+                <button
+                  type="button"
+                  onClick={() => setOtherGroupMode("create")}
+                  className={`tactile-btn py-1 rounded-md font-medium cursor-pointer ${
+                    otherGroupMode === "create"
+                      ? "bg-[#FF5C1B] text-[#11100F] font-semibold"
+                      : "text-[#A8A095]"
+                  }`}
+                >
+                  Crea gruppo
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setOtherGroupMode("join")}
+                  className={`tactile-btn py-1 rounded-md font-medium cursor-pointer ${
+                    otherGroupMode === "join"
+                      ? "bg-[#FF5C1B] text-[#11100F] font-semibold"
+                      : "text-[#A8A095]"
+                  }`}
+                >
+                  Unisciti
+                </button>
+              </div>
+
+              {otherGroupMode === "create" ? (
+                <input
+                  type="text"
+                  required
+                  placeholder="Nome nuovo gruppo"
+                  value={otherGroupName}
+                  onChange={(e) => setOtherGroupName(e.target.value)}
+                  className="w-full rounded-lg bg-[#181614] border border-[#2E2A26] px-2.5 py-1.5 text-[#F3EFEA]"
+                />
+              ) : (
+                <input
+                  type="text"
+                  required
+                  placeholder="Codice invito (es. A1B2C3D4)"
+                  value={otherInviteCode}
+                  onChange={(e) => setOtherInviteCode(e.target.value.toUpperCase())}
+                  className="w-full rounded-lg bg-[#181614] border border-[#2E2A26] px-2.5 py-1.5 font-mono uppercase text-[#F3EFEA]"
+                />
+              )}
+
+              <div className="grid grid-cols-2 gap-2">
+                <input
+                  type="text"
+                  required
+                  placeholder="Tuo nome"
+                  value={otherDisplayName}
+                  onChange={(e) => setOtherDisplayName(e.target.value)}
+                  className="rounded-lg bg-[#181614] border border-[#2E2A26] px-2.5 py-1.5 text-[#F3EFEA]"
+                />
+                <input
+                  type="password"
+                  required
+                  minLength={4}
+                  placeholder="Passphrase E2E"
+                  value={otherPassphrase}
+                  onChange={(e) => setOtherPassphrase(e.target.value)}
+                  className="rounded-lg bg-[#181614] border border-[#2E2A26] px-2.5 py-1.5 text-[#F3EFEA]"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={groupBusy}
+                className="tactile-btn w-full py-2 rounded-lg bg-[#FF5C1B] hover:bg-[#E54D10] disabled:opacity-50 text-[#11100F] font-semibold cursor-pointer"
+              >
+                {groupBusy
+                  ? "Attendere..."
+                  : otherGroupMode === "create"
+                    ? "Crea e passa al gruppo"
+                    : "Unisciti e sblocca"}
+              </button>
+            </form>
+          )}
+        </div>
+
+        {groupNotice && (
+          <p className="text-xs text-[#E6DFD6] bg-[#0C0B0A] border border-[#2E2A26] rounded-xl p-2.5">
+            {groupNotice}
+          </p>
+        )}
+      </section>
+
       {/* Anycubic Cloud Token Section */}
       <form
         onSubmit={handleSaveCloud}
@@ -404,6 +668,41 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
             type="checkbox"
             checked={form.sync_lifecycle_with_slicer}
             onChange={(e) => setForm({ ...form, sync_lifecycle_with_slicer: e.target.checked })}
+            className="accent-[#FF5C1B]"
+          />
+        </label>
+
+        <label className="flex items-center justify-between gap-2 py-1 cursor-pointer">
+          <span className="text-[#E6DFD6]">
+            Ricorda chiave E2EE su questo PC (sblocco automatico al riavvio)
+          </span>
+          <input
+            type="checkbox"
+            checked={form.remember_group_key}
+            onChange={(e) => setForm({ ...form, remember_group_key: e.target.checked })}
+            className="accent-[#FF5C1B]"
+          />
+        </label>
+
+        <label className="flex items-center justify-between gap-2 py-1 cursor-pointer">
+          <span className="text-[#E6DFD6]">
+            Avvia SpoolSplit in Tray all&apos;accesso di Windows (Autostart)
+          </span>
+          <input
+            type="checkbox"
+            disabled={autostartBusy}
+            checked={snapshot.autostart_enabled}
+            onChange={async (e) => {
+              setAutostartBusy(true);
+              setTestResult(null);
+              try {
+                onUpdated(await api.setAutostartEnabled(e.target.checked));
+              } catch (err) {
+                setTestResult(`Errore avvio automatico: ${String(err)}`);
+              } finally {
+                setAutostartBusy(false);
+              }
+            }}
             className="accent-[#FF5C1B]"
           />
         </label>

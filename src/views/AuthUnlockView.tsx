@@ -1,5 +1,5 @@
-import { useState, type FormEvent } from "react";
-import { KeyRound, Lock, ShieldCheck, UserPlus, Users } from "lucide-react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { AlertCircle, KeyRound, Lock, ShieldCheck, UserPlus, Users } from "lucide-react";
 import type { BootstrapSnapshot } from "../types";
 import { api } from "../lib/tauri";
 
@@ -23,10 +23,30 @@ export function AuthUnlockView({ snapshot, onUpdated }: AuthUnlockViewProps) {
   const [displayName, setDisplayName] = useState("");
   const [inviteCode, setInviteCode] = useState("");
   const [passphrase, setPassphrase] = useState("");
+  const [rememberKey, setRememberKey] = useState(snapshot.settings.remember_group_key);
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
+  const prevGroupCountRef = useRef(snapshot.groups.length);
+
+  useEffect(() => {
+    setRememberKey(snapshot.settings.remember_group_key);
+  }, [snapshot.settings.remember_group_key]);
+
+  useEffect(() => {
+    const prevCount = prevGroupCountRef.current;
+    prevGroupCountRef.current = snapshot.groups.length;
+    if (snapshot.groups.length > 0) {
+      if (prevCount === 0) {
+        setGroupMode("unlock");
+      }
+      setSelectedGroupId((prev) => {
+        if (prev && snapshot.groups.some((g) => g.id === prev)) return prev;
+        return snapshot.active_group?.id ?? snapshot.groups[0].id;
+      });
+    }
+  }, [snapshot.groups, snapshot.active_group]);
 
   const handleAuthSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -62,13 +82,13 @@ export function AuthUnlockView({ snapshot, onUpdated }: AuthUnlockViewProps) {
       if (groupMode === "unlock") {
         const gid = selectedGroupId || snapshot.groups[0]?.id;
         if (!gid) throw new Error("Seleziona un gruppo");
-        const snap = await api.unlockGroup(gid, passphrase);
+        const snap = await api.unlockGroup(gid, passphrase, rememberKey);
         onUpdated(snap);
       } else if (groupMode === "create") {
-        const snap = await api.createGroup(groupName, displayName, passphrase);
+        const snap = await api.createGroup(groupName, displayName, passphrase, rememberKey);
         onUpdated(snap);
       } else {
-        const snap = await api.joinGroup(inviteCode, displayName, passphrase);
+        const snap = await api.joinGroup(inviteCode, displayName, passphrase, rememberKey);
         onUpdated(snap);
       }
     } catch (err) {
@@ -97,6 +117,13 @@ export function AuthUnlockView({ snapshot, onUpdated }: AuthUnlockViewProps) {
             : "Gestisci bobine divise a metà e log di stampa cifrati End-to-End con il tuo amico."}
         </p>
       </div>
+
+      {!isSignedIn && snapshot.last_auth_error && (
+        <div className="rounded-xl border border-[#F04438]/50 bg-[#F04438]/10 p-3 text-xs text-[#FECACA] flex items-start gap-2">
+          <AlertCircle className="w-4 h-4 text-[#F04438] shrink-0 mt-0.5" />
+          <span>{snapshot.last_auth_error}</span>
+        </div>
+      )}
 
       {!isSignedIn ? (
         <form
@@ -309,6 +336,16 @@ export function AuthUnlockView({ snapshot, onUpdated }: AuthUnlockViewProps) {
               placeholder="Passphrase segreta scelta tra voi due"
               className="w-full rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-3 py-2 text-sm text-[#F3EFEA]"
             />
+          </label>
+
+          <label className="flex items-center gap-2 text-xs text-[#A8A095] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={rememberKey}
+              onChange={(e) => setRememberKey(e.target.checked)}
+              className="accent-[#FF5C1B]"
+            />
+            Ricorda chiave su questo PC (sblocco automatico al riavvio)
           </label>
 
           <button

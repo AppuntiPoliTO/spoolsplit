@@ -12,9 +12,10 @@ use state::AppState;
 use tauri::{Emitter, Manager};
 use tracing::warn;
 
-fn parse_cli_flags() -> (Option<u32>, bool) {
+fn parse_cli_flags() -> (Option<u32>, bool, bool) {
     let mut linked_pid = None;
     let mut show_on_start = false;
+    let mut autostart = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--linked-slicer-pid" {
@@ -25,9 +26,11 @@ fn parse_cli_flags() -> (Option<u32>, bool) {
             }
         } else if arg == "--show" {
             show_on_start = true;
+        } else if arg == "--autostart" {
+            autostart = true;
         }
     }
-    (linked_pid, show_on_start)
+    (linked_pid, show_on_start, autostart)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -39,7 +42,7 @@ pub fn run() {
         )
         .init();
 
-    let (linked_pid, show_on_start) = parse_cli_flags();
+    let (linked_pid, show_on_start, autostart) = parse_cli_flags();
     let app_state = AppState::init(linked_pid).expect("Inizializzazione AppState fallita");
 
     tauri::Builder::default()
@@ -58,7 +61,7 @@ pub fn run() {
         })
         .setup(move |app| {
             let _tray = setup_tray(app.handle())?;
-            if show_on_start {
+            if (linked_pid.is_none() && !autostart) || show_on_start {
                 show_main_window(app.handle());
             }
 
@@ -66,6 +69,8 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 let state = handle.state::<AppState>();
                 state.restore_saved_session().await;
+                let snap = state.snapshot().await;
+                let _ = handle.emit("state:updated", &snap);
                 state.spawn_background_loops(handle.clone());
                 state.restart_printer_monitor(handle.clone()).await;
 
@@ -108,9 +113,14 @@ pub fn run() {
             commands::create_group,
             commands::join_group,
             commands::unlock_group,
+            commands::lock_group,
+            commands::switch_group,
             commands::sync_now,
             commands::create_spool,
             commands::update_spool,
+            commands::update_spool_details,
+            commands::calibrate_spool,
+            commands::settle_friend_balance,
             commands::adjust_spool_manual,
             commands::set_print_assignment,
             commands::save_anycubic_cloud_config,
@@ -120,7 +130,10 @@ pub fn run() {
             commands::mount_spool_to_ace,
             commands::archive_spool,
             commands::load_gcode_file,
+            commands::load_gcode_content,
+            commands::clear_gcode_map,
             commands::save_settings,
+            commands::set_autostart_enabled,
             commands::detect_slicer_path,
             commands::launch_slicer_now,
             commands::test_kobra_handshake,

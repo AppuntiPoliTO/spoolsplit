@@ -7,7 +7,13 @@ import type {
   PrintLogPayload,
   SpoolRow,
 } from "../types";
-import { decryptLogPayload, deriveGroupKey } from "../lib/crypto";
+import {
+  createKeyCanary,
+  decryptLogPayload,
+  deriveGroupKey,
+  verifyKeyCanary,
+} from "../lib/crypto";
+import { supabase } from "../lib/supabase";
 
 interface HistoryViewProps {
   group: GroupRecord;
@@ -15,7 +21,10 @@ interface HistoryViewProps {
   spools: SpoolRow[];
   members: GroupMember[];
   groupKey: CryptoKey | null;
-  onUnlockKey: (key: CryptoKey, rememberInSession: boolean, passphrase: string) => void;
+  onUnlockKey: (
+    key: CryptoKey,
+    rememberMode: "none" | "session" | "device",
+  ) => Promise<void> | void;
   onLockKey: () => void;
 }
 
@@ -34,7 +43,7 @@ export function HistoryView({
   onLockKey,
 }: HistoryViewProps) {
   const [passphrase, setPassphrase] = useState("");
-  const [rememberSession, setRememberSession] = useState(false);
+  const [rememberMode, setRememberMode] = useState<"none" | "session" | "device">("device");
   const [unlockBusy, setUnlockBusy] = useState(false);
   const [unlockErr, setUnlockErr] = useState<string | null>(null);
   const [decryptedMap, setDecryptedMap] = useState<Record<string, DecryptedMapEntry>>({});
@@ -78,7 +87,36 @@ export function HistoryView({
     setUnlockBusy(true);
     try {
       const key = await deriveGroupKey(passphrase, group.kdf_salt);
-      onUnlockKey(key, rememberSession, passphrase);
+      if (group.key_canary && group.key_canary_nonce) {
+        await verifyKeyCanary(key, group.id, group.key_canary, group.key_canary_nonce);
+      } else {
+        if (logs.length > 0) {
+          const sample = logs[0];
+          try {
+            await decryptLogPayload(
+              key,
+              sample.encrypted_payload,
+              sample.nonce,
+              sample.group_id,
+              sample.spool_id,
+            );
+          } catch {
+            throw new Error(
+              "Passphrase errata: impossibile decifrare i log esistenti del gruppo.",
+            );
+          }
+        }
+        const canary = await createKeyCanary(key, group.id);
+        const { error: canaryErr } = await supabase.rpc("set_group_key_canary", {
+          p_group_id: group.id,
+          p_canary: canary.ciphertextB64,
+          p_nonce: canary.nonceB64,
+        });
+        if (canaryErr) {
+          console.warn("Impossibile salvare canary gruppo:", canaryErr.message);
+        }
+      }
+      await onUnlockKey(key, rememberMode);
       setPassphrase("");
     } catch (err) {
       setUnlockErr(String(err));
@@ -134,15 +172,38 @@ export function HistoryView({
               {unlockBusy ? "Sblocco..." : "Sblocca"}
             </button>
           </div>
-          <label className="flex items-center gap-2 text-[11px] text-[#A8A095] cursor-pointer">
-            <input
-              type="checkbox"
-              checked={rememberSession}
-              onChange={(e) => setRememberSession(e.target.checked)}
-              className="accent-[#FF5C1B]"
-            />
-            Ricorda solo per questa scheda (sessionStorage)
-          </label>
+          <div className="flex flex-wrap gap-3 text-[11px] text-[#A8A095]">
+            <label className="flex items-center gap-1.5 cursor-pointer">
+              <input
+                type="radio"
+                name="web-remember-mode"
+                checked={rememberMode === "device"}
+                onChange={() => setRememberMode("device")}
+                className="accent-[#FF5C1B]"
+              />
+              Ricorda chiave sblocco su questo dispositivo
+            </label>
+            <label className="flex items-center gap-1.5 cursor-pointer">
+              <input
+                type="radio"
+                name="web-remember-mode"
+                checked={rememberMode === "session"}
+                onChange={() => setRememberMode("session")}
+                className="accent-[#FF5C1B]"
+              />
+              Solo questa scheda
+            </label>
+            <label className="flex items-center gap-1.5 cursor-pointer">
+              <input
+                type="radio"
+                name="web-remember-mode"
+                checked={rememberMode === "none"}
+                onChange={() => setRememberMode("none")}
+                className="accent-[#FF5C1B]"
+              />
+              Non salvare
+            </label>
+          </div>
           {unlockErr && <p className="text-xs text-[#FCA5A5]">{unlockErr}</p>}
         </form>
       ) : (
