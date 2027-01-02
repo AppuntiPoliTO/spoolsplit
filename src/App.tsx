@@ -1,20 +1,40 @@
 import { useEffect, useRef, useState } from "react";
-import { AlertTriangle, CloudOff, Disc, History, Settings } from "lucide-react";
+import {
+  AlertTriangle,
+  CloudOff,
+  History,
+  Layers,
+  Monitor,
+  Moon,
+  PackageOpen,
+  RefreshCw,
+  Settings,
+  Sun,
+} from "lucide-react";
 import type { BootstrapSnapshot } from "./types";
 import { api, subscribeEvents } from "./lib/tauri";
+import { formatUserError } from "./lib/errors";
+import {
+  getSavedAccent,
+  getSavedThemeMode,
+  saveAndApplyTheme,
+  type ThemeMode,
+} from "./lib/theme";
 import { AuthUnlockView } from "./views/AuthUnlockView";
 import { DashboardView } from "./views/DashboardView";
 import { LogsView } from "./views/LogsView";
 import { SettingsView } from "./views/SettingsView";
 import { LivePrintBanner } from "./components/LivePrintBanner";
 
-type Tab = "spools" | "logs" | "settings";
+type NavSection = "overview" | "shelf" | "logs" | "settings";
 
 export function App() {
   const [snapshot, setSnapshot] = useState<BootstrapSnapshot | null>(null);
-  const [tab, setTab] = useState<Tab>("spools");
+  const [section, setSection] = useState<NavSection>("overview");
   const [toast, setToast] = useState<string | null>(null);
   const [actionErr, setActionErr] = useState<string | null>(null);
+  const [syncing, setSyncing] = useState(false);
+  const [themeMode, setThemeMode] = useState<ThemeMode>(getSavedThemeMode);
   const lastFocusSyncRef = useRef(0);
   const toastTimerRef = useRef<number | null>(null);
 
@@ -65,13 +85,32 @@ export function App() {
     return () => window.removeEventListener("focus", handleFocus);
   }, [snapshot?.session_user_id, snapshot?.active_group?.id, snapshot?.is_unlocked]);
 
+  const cycleTheme = () => {
+    const order: ThemeMode[] = ["system", "light", "dark"];
+    const next = order[(order.indexOf(themeMode) + 1) % order.length];
+    setThemeMode(next);
+    saveAndApplyTheme(next, getSavedAccent());
+  };
+
+  const handleManualSync = async () => {
+    setSyncing(true);
+    setActionErr(null);
+    try {
+      setSnapshot(await api.syncNow());
+    } catch (err) {
+      setActionErr(formatUserError(err));
+    } finally {
+      setSyncing(false);
+    }
+  };
+
   if (!snapshot) {
     return (
-      <div className="min-h-screen bg-[#11100F] flex items-center justify-center p-6">
+      <div className="min-h-screen flex items-center justify-center p-6">
         <div className="w-full max-w-md space-y-3">
-          <div className="h-8 w-40 rounded-lg bg-[#181614] border border-[#2E2A26] animate-pulse" />
-          <div className="h-28 w-full rounded-xl bg-[#181614] border border-[#2E2A26] animate-pulse" />
-          <div className="h-28 w-full rounded-xl bg-[#181614] border border-[#2E2A26] animate-pulse" />
+          <div className="h-8 w-40 rounded-xl apple-surface animate-pulse" />
+          <div className="h-28 w-full rounded-2xl apple-surface animate-pulse" />
+          <div className="h-28 w-full rounded-2xl apple-surface animate-pulse" />
         </div>
       </div>
     );
@@ -85,165 +124,358 @@ export function App() {
     snapshot.group_members.find((m) => m.user_id !== snapshot.session_user_id)?.display_name ??
     "Amico";
 
+  const pendingCloudCount = snapshot.pending_cloud_projects?.length ?? 0;
+  const hasUpdate = Boolean(snapshot.available_update?.update_available);
+  const printerOnline =
+    snapshot.telemetry.printer_online ||
+    Boolean(snapshot.active_group?.connected_printer_online);
+  const printerName =
+    snapshot.active_group?.connected_printer_name ||
+    snapshot.telemetry.printer_name ||
+    "Kobra 3";
+
+  const navItems: Array<{
+    id: NavSection;
+    label: string;
+    icon: typeof Layers;
+    badge?: number;
+    dot?: boolean;
+  }> = [
+    { id: "overview", label: "Panoramica", icon: Layers },
+    { id: "shelf", label: "Scaffale", icon: PackageOpen },
+    {
+      id: "logs",
+      label: "Cronologia",
+      icon: History,
+      badge: pendingCloudCount > 0 ? pendingCloudCount : undefined,
+    },
+    { id: "settings", label: "Impostazioni", icon: Settings, dot: hasUpdate },
+  ];
+
+  const ThemeIcon = themeMode === "light" ? Sun : themeMode === "dark" ? Moon : Monitor;
+  const themeLabel =
+    themeMode === "light" ? "Chiaro" : themeMode === "dark" ? "Scuro" : "Sistema";
+
+  if (!readyForDashboard) {
+    return (
+      <div className="min-h-screen flex flex-col">
+        <header
+          className="px-5 py-3 flex items-center justify-between border-b"
+          style={{ borderColor: "var(--hairline)" }}
+        >
+          <div className="flex items-center gap-2.5">
+            <AppLogo />
+            <span className="font-semibold text-sm tracking-tight">SpoolSplit</span>
+          </div>
+          <button
+            type="button"
+            onClick={cycleTheme}
+            className="tactile-btn inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg apple-well text-xs font-medium cursor-pointer"
+            style={{ color: "var(--ink-2)" }}
+            title="Cambia tema (Sistema / Chiaro / Scuro)"
+          >
+            <ThemeIcon className="w-3.5 h-3.5" />
+            {themeLabel}
+          </button>
+        </header>
+        <main className="flex-1 flex items-center justify-center p-4">
+          <AuthUnlockView snapshot={snapshot} onUpdated={setSnapshot} />
+        </main>
+      </div>
+    );
+  }
+
   return (
-    <div className="min-h-screen bg-[#11100F] text-[#F3EFEA] flex flex-col">
-      {/* Rams Instrument Header */}
-      <header className="sticky top-0 z-20 border-b border-[#2E2A26] bg-[#11100F]/95 px-4 py-2.5">
-        <div className="max-w-3xl mx-auto flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <svg
-              viewBox="0 0 28 28"
-              className="w-7 h-7 shrink-0"
-              aria-hidden="true"
-            >
-              <rect
-                x="1"
-                y="1"
-                width="26"
-                height="26"
-                rx="6"
-                fill="#181614"
-                stroke="#2E2A26"
-                strokeWidth="1.25"
-              />
-              <path
-                d="M 14 21 A 7 7 0 0 1 14 7"
-                fill="none"
-                stroke="#FF5C1B"
-                strokeWidth="2.4"
-                strokeLinecap="round"
-              />
-              <path
-                d="M 14 21 A 7 7 0 0 0 14 7"
-                fill="none"
-                stroke="#5BC0EB"
-                strokeWidth="2.4"
-                strokeLinecap="round"
-              />
-              <circle cx="14" cy="14" r="2.2" fill="#F3EFEA" />
-            </svg>
+    <div className="min-h-screen flex flex-col md:flex-row">
+      {/* Desktop macOS Sidebar */}
+      <aside
+        className="hidden md:flex md:w-58 md:shrink-0 md:flex-col md:sticky md:top-0 md:h-screen border-r backdrop-blur-xl px-3 py-4 justify-between"
+        style={{
+          backgroundColor: "var(--surface-sidebar)",
+          borderColor: "var(--hairline)",
+        }}
+      >
+        <div className="space-y-5">
+          {/* App Brand */}
+          <div className="flex items-center gap-2.5 px-2">
+            <AppLogo />
             <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <span className="font-semibold text-sm tracking-tight text-[#F3EFEA]">
-                  SpoolSplit
-                </span>
-                {snapshot.active_group && (
-                  <span className="hidden sm:inline text-xs text-[#A8A095] truncate">
-                    · {snapshot.active_group.name}
-                  </span>
-                )}
+              <div className="text-[14px] font-semibold tracking-tight leading-tight">
+                SpoolSplit
               </div>
+              {snapshot.active_group && (
+                <div
+                  className="text-[11px] truncate leading-tight mt-0.5"
+                  style={{ color: "var(--ink-2)" }}
+                >
+                  {snapshot.active_group.name}
+                </div>
+              )}
             </div>
+          </div>
+
+          {/* Primary Navigation */}
+          <nav aria-label="Navigazione principale" className="space-y-1">
+            {navItems.map((item) => {
+              const Icon = item.icon;
+              const active = section === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setSection(item.id)}
+                  className="tactile-btn w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-[13px] font-medium cursor-pointer"
+                  style={{
+                    backgroundColor: active ? "var(--accent-soft)" : "transparent",
+                    color: active ? "var(--accent)" : "var(--ink-1)",
+                  }}
+                >
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <Icon className="w-4 h-4 shrink-0" />
+                    <span className="truncate">{item.label}</span>
+                  </span>
+                  {item.badge !== undefined && (
+                    <span
+                      className="px-1.5 py-0.5 rounded-full text-[10px] font-semibold tabular-nums"
+                      style={{
+                        backgroundColor: "var(--accent)",
+                        color: "var(--accent-fg)",
+                      }}
+                    >
+                      {item.badge}
+                    </span>
+                  )}
+                  {item.dot && !item.badge && (
+                    <span
+                      className="w-2 h-2 rounded-full"
+                      style={{ backgroundColor: "var(--accent)" }}
+                    />
+                  )}
+                </button>
+              );
+            })}
+          </nav>
+        </div>
+
+        {/* Live Printer & Sync Dock */}
+        <div className="space-y-2.5 pt-3 border-t" style={{ borderColor: "var(--hairline)" }}>
+          <div className="rounded-xl apple-well p-2.5 space-y-1.5 text-[11px]">
+            <div className="flex items-center justify-between gap-1.5">
+              <span className="flex items-center gap-1.5 font-medium truncate">
+                <span
+                  className="w-2 h-2 rounded-full shrink-0"
+                  style={{
+                    backgroundColor: printerOnline ? "var(--ok)" : "var(--ink-3)",
+                  }}
+                />
+                <span className="truncate">{printerName}</span>
+              </span>
+              <button
+                type="button"
+                disabled={syncing}
+                onClick={handleManualSync}
+                className="tactile-btn p-1 rounded-md cursor-pointer disabled:opacity-50"
+                style={{ color: "var(--ink-2)" }}
+                title="Sincronizza ora"
+                aria-label="Sincronizza ora"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${syncing ? "animate-spin" : ""}`} />
+              </button>
+            </div>
+
+            <div className="flex items-center justify-between gap-1" style={{ color: "var(--ink-2)" }}>
+              <span>
+                {snapshot.last_sync_at
+                  ? `Sync ${new Date(snapshot.last_sync_at).toLocaleTimeString("it-IT", {
+                      hour: "2-digit",
+                      minute: "2-digit",
+                    })}`
+                  : "In attesa sync"}
+              </span>
+              {snapshot.pending_sync_count > 0 && (
+                <span
+                  className="inline-flex items-center gap-1 font-medium tabular-nums"
+                  style={{ color: "var(--warn)" }}
+                >
+                  <CloudOff className="w-3 h-3" />
+                  {snapshot.pending_sync_count}
+                </span>
+              )}
+            </div>
+
+            {snapshot.dead_letter_count > 0 && (
+              <div className="text-[10px] font-medium" style={{ color: "var(--danger)" }}>
+                {snapshot.dead_letter_count} op. non sincronizzabile
+              </div>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={cycleTheme}
+            className="tactile-btn w-full flex items-center justify-between px-2.5 py-1.5 rounded-xl text-xs cursor-pointer"
+            style={{ color: "var(--ink-2)" }}
+          >
+            <span className="flex items-center gap-2">
+              <ThemeIcon className="w-3.5 h-3.5" />
+              Tema: {themeLabel}
+            </span>
+          </button>
+        </div>
+      </aside>
+
+      {/* Compact Top Bar for narrow tray/window sizes (< md) */}
+      <header
+        className="md:hidden sticky top-0 z-20 backdrop-blur-xl border-b px-3.5 py-2.5 space-y-2"
+        style={{
+          backgroundColor: "var(--surface-sidebar)",
+          borderColor: "var(--hairline)",
+        }}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <AppLogo />
+            <span className="font-semibold text-sm tracking-tight truncate">SpoolSplit</span>
+            <span
+              className="w-2 h-2 rounded-full shrink-0"
+              style={{ backgroundColor: printerOnline ? "var(--ok)" : "var(--ink-3)" }}
+              title={printerName}
+            />
             {snapshot.pending_sync_count > 0 && (
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] bg-[#E0A44B]/15 border border-[#E0A44B]/40 text-[#E0A44B] font-mono tabular-nums">
+              <span
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium tabular-nums"
+                style={{ backgroundColor: "var(--warn-soft)", color: "var(--warn)" }}
+              >
                 <CloudOff className="w-3 h-3" />
                 {snapshot.pending_sync_count}
               </span>
             )}
           </div>
 
-          {readyForDashboard && (
-            <nav
-              role="tablist"
-              aria-label="Navigazione principale"
-              className="inline-flex rounded-lg bg-[#0C0B0A] p-0.5 border border-[#2E2A26]"
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              disabled={syncing}
+              onClick={handleManualSync}
+              className="tactile-btn p-1.5 rounded-lg apple-well cursor-pointer"
+              aria-label="Sincronizza ora"
             >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={tab === "spools"}
-                onClick={() => setTab("spools")}
-                className={`tactile-btn inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium cursor-pointer ${
-                  tab === "spools"
-                    ? "bg-[#1E1B18] text-[#F3EFEA] border border-[#433D37]"
-                    : "text-[#A8A095] hover:text-[#F3EFEA] border border-transparent"
-                }`}
-              >
-                <Disc className="w-3.5 h-3.5 text-[#FF5C1B]" /> Bobine
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={tab === "logs"}
-                onClick={() => setTab("logs")}
-                className={`tactile-btn inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium cursor-pointer ${
-                  tab === "logs"
-                    ? "bg-[#1E1B18] text-[#F3EFEA] border border-[#433D37]"
-                    : "text-[#A8A095] hover:text-[#F3EFEA] border border-transparent"
-                }`}
-              >
-                <History className="w-3.5 h-3.5" /> Log
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={tab === "settings"}
-                onClick={() => setTab("settings")}
-                className={`tactile-btn inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium cursor-pointer ${
-                  tab === "settings"
-                    ? "bg-[#1E1B18] text-[#F3EFEA] border border-[#433D37]"
-                    : "text-[#A8A095] hover:text-[#F3EFEA] border border-transparent"
-                }`}
-              >
-                <Settings className="w-3.5 h-3.5" /> Impostazioni
-              </button>
-            </nav>
-          )}
+              <RefreshCw className={`w-3.5 h-3.5 ${syncing ? "animate-spin" : ""}`} />
+            </button>
+            <button
+              type="button"
+              onClick={cycleTheme}
+              className="tactile-btn p-1.5 rounded-lg apple-well cursor-pointer"
+              aria-label="Cambia tema"
+            >
+              <ThemeIcon className="w-3.5 h-3.5" />
+            </button>
+          </div>
         </div>
+
+        <nav
+          role="tablist"
+          aria-label="Navigazione compatta"
+          className="grid grid-cols-4 rounded-xl apple-well p-0.5"
+        >
+          {navItems.map((item) => {
+            const active = section === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => setSection(item.id)}
+                className="tactile-btn py-1.5 px-2 rounded-[10px] text-[11px] font-medium flex items-center justify-center gap-1 cursor-pointer truncate"
+                style={{
+                  backgroundColor: active ? "var(--surface-card)" : "transparent",
+                  color: active ? "var(--ink-1)" : "var(--ink-2)",
+                  boxShadow: active ? "0 1px 2px rgba(0,0,0,0.08)" : "none",
+                }}
+              >
+                <span className="truncate">{item.label}</span>
+                {item.badge !== undefined && (
+                  <span
+                    className="px-1.5 rounded-full text-[10px] font-semibold"
+                    style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
+                  >
+                    {item.badge}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </nav>
       </header>
 
-      <main className="flex-1 p-4 max-w-3xl w-full mx-auto space-y-3.5">
-        {toast && (
-          <div
-            role="status"
-            aria-live="polite"
-            className="rounded-xl border border-[#34D399]/45 bg-[#34D399]/10 px-3.5 py-2 text-xs text-[#A7F3D0]"
-          >
-            {toast}
-          </div>
-        )}
-
-        {actionErr && (
-          <div
-            role="alert"
-            className="rounded-xl border border-[#F04438]/45 bg-[#F04438]/12 px-3.5 py-2 text-xs text-[#FECACA] flex items-center justify-between gap-2"
-          >
-            <span>{actionErr}</span>
-            <button
-              type="button"
-              onClick={() => setActionErr(null)}
-              className="text-xs underline cursor-pointer shrink-0"
+      {/* Main Content Area */}
+      <main className="flex-1 min-w-0 p-4 md:p-6">
+        <div className="max-w-4xl mx-auto space-y-4">
+          {toast && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="rounded-xl px-3.5 py-2.5 text-xs font-medium border"
+              style={{
+                backgroundColor: "var(--ok-soft)",
+                borderColor: "var(--ok)",
+                color: "var(--ok)",
+              }}
             >
-              Chiudi
-            </button>
-          </div>
-        )}
+              {toast}
+            </div>
+          )}
 
-        {readyForDashboard && snapshot.anycubic_token_expired && (
-          <div
-            role="alert"
-            className="rounded-xl border border-[#F04438]/55 bg-[#F04438]/12 px-3.5 py-2.5 text-xs text-[#FECACA] flex items-center justify-between gap-2"
-          >
-            <span className="flex items-center gap-2">
-              <AlertTriangle className="w-4 h-4 text-[#F04438] shrink-0" />
-              <span>
-                Token Anycubic scaduto: basta che uno dei due lo aggiorni nelle Impostazioni.
+          {actionErr && (
+            <div
+              role="alert"
+              className="rounded-xl px-3.5 py-2.5 text-xs flex items-center justify-between gap-2 border"
+              style={{
+                backgroundColor: "var(--danger-soft)",
+                borderColor: "var(--danger)",
+                color: "var(--danger)",
+              }}
+            >
+              <span>{actionErr}</span>
+              <button
+                type="button"
+                onClick={() => setActionErr(null)}
+                className="font-medium underline cursor-pointer shrink-0"
+              >
+                Chiudi
+              </button>
+            </div>
+          )}
+
+          {snapshot.anycubic_token_expired && (
+            <div
+              role="alert"
+              className="rounded-xl px-3.5 py-2.5 text-xs flex items-center justify-between gap-3 border"
+              style={{
+                backgroundColor: "var(--danger-soft)",
+                borderColor: "var(--danger)",
+                color: "var(--ink-1)",
+              }}
+            >
+              <span className="flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0" style={{ color: "var(--danger)" }} />
+                <span>
+                  Token Anycubic Cloud scaduto: basta che uno dei due lo aggiorni nelle Impostazioni.
+                </span>
               </span>
-            </span>
-            <button
-              type="button"
-              onClick={() => setTab("settings")}
-              className="tactile-btn px-2.5 py-1 rounded-lg bg-[#F04438] text-white font-semibold shrink-0 cursor-pointer"
-            >
-              Aggiorna
-            </button>
-          </div>
-        )}
+              <button
+                type="button"
+                onClick={() => setSection("settings")}
+                className="tactile-btn px-3 py-1 rounded-lg text-xs font-semibold shrink-0 cursor-pointer"
+                style={{ backgroundColor: "var(--danger)", color: "#FFFFFF" }}
+              >
+                Aggiorna
+              </button>
+            </div>
+          )}
 
-        {!readyForDashboard ? (
-          <AuthUnlockView snapshot={snapshot} onUpdated={setSnapshot} />
-        ) : (
-          <>
+          {section !== "settings" && (
             <LivePrintBanner
               snapshot={snapshot}
               partnerName={partnerName}
@@ -253,22 +485,64 @@ export function App() {
                 try {
                   setSnapshot(await api.setPrintAssignment(a));
                 } catch (err) {
-                  setActionErr(`Errore cambio assegnazione: ${String(err)}`);
+                  setActionErr(formatUserError(err));
                 }
               }}
             />
+          )}
 
-            {tab === "spools" && (
-              <DashboardView snapshot={snapshot} onUpdated={setSnapshot} />
-            )}
-            {tab === "logs" && <LogsView snapshot={snapshot} />}
-            {tab === "settings" && (
-              <SettingsView snapshot={snapshot} onUpdated={setSnapshot} />
-            )}
-          </>
-        )}
+          {(section === "overview" || section === "shelf") && (
+            <DashboardView
+              snapshot={snapshot}
+              viewMode={section}
+              onUpdated={setSnapshot}
+            />
+          )}
+          {section === "logs" && (
+            <LogsView
+              snapshot={snapshot}
+              onUpdated={setSnapshot}
+              onRequestUnlock={() => api.lockGroup().then(setSnapshot).catch(() => {})}
+            />
+          )}
+          {section === "settings" && (
+            <SettingsView snapshot={snapshot} onUpdated={setSnapshot} />
+          )}
+        </div>
       </main>
     </div>
+  );
+}
+
+function AppLogo() {
+  return (
+    <svg viewBox="0 0 28 28" className="w-7 h-7 shrink-0" aria-hidden="true">
+      <rect
+        x="1"
+        y="1"
+        width="26"
+        height="26"
+        rx="7"
+        fill="var(--surface-well)"
+        stroke="var(--hairline-strong)"
+        strokeWidth="1.25"
+      />
+      <path
+        d="M 14 21 A 7 7 0 0 1 14 7"
+        fill="none"
+        stroke="var(--accent)"
+        strokeWidth="2.4"
+        strokeLinecap="round"
+      />
+      <path
+        d="M 14 21 A 7 7 0 0 0 14 7"
+        fill="none"
+        stroke="var(--partner)"
+        strokeWidth="2.4"
+        strokeLinecap="round"
+      />
+      <circle cx="14" cy="14" r="2.2" fill="var(--ink-1)" />
+    </svg>
   );
 }
 

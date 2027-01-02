@@ -5,19 +5,34 @@ import {
   ChevronUp,
   Cloud,
   Copy,
+  Download,
   Eye,
   EyeOff,
   Lock,
   LogOut,
+  MessageSquare,
+  Monitor,
+  Moon,
+  Palette,
   Play,
   RefreshCw,
   ShieldCheck,
+  Sun,
   Terminal,
   UserPlus,
   Users,
 } from "lucide-react";
-import type { AppSettings, BootstrapSnapshot, CloudDiagnosticReport } from "../types";
+import type { AppSettings, BootstrapSnapshot, CloudDiagnosticReport, UpdateInfo } from "../types";
 import { api } from "../lib/tauri";
+import { formatUserError } from "../lib/errors";
+import {
+  ACCENT_OPTIONS,
+  getSavedAccent,
+  getSavedThemeMode,
+  saveAndApplyTheme,
+  type AccentColor,
+  type ThemeMode,
+} from "../lib/theme";
 
 interface SettingsViewProps {
   snapshot: BootstrapSnapshot;
@@ -26,17 +41,25 @@ interface SettingsViewProps {
 
 export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
   const [form, setForm] = useState<AppSettings>(snapshot.settings);
+  const [themeMode, setThemeMode] = useState<ThemeMode>(getSavedThemeMode);
+  const [accent, setAccent] = useState<AccentColor>(getSavedAccent);
+
   const [cloudTokenInput, setCloudTokenInput] = useState("");
   const [showToken, setShowToken] = useState(false);
   const [selectedPrinterId, setSelectedPrinterId] = useState<string>(
     snapshot.selected_printer_id ?? "",
   );
   const [showTokenGuide, setShowTokenGuide] = useState(false);
-  const [cloudAction, setCloudAction] = useState<null | "save" | "test" | "refresh">(null);
+  const [cloudAction, setCloudAction] = useState<null | "save" | "test" | "refresh" | "cutoff">(null);
   const cloudBusy = cloudAction !== null;
   const [cloudNotice, setCloudNotice] = useState<string | null>(null);
   const [diagReport, setDiagReport] = useState<CloudDiagnosticReport | null>(null);
   const [copiedDump, setCopiedDump] = useState(false);
+
+  const [cutoffDate, setCutoffDate] = useState<string>(() => {
+    const ts = snapshot.active_group?.history_since_ts || snapshot.settings.history_since_ts || 1796922045;
+    return new Date(ts * 1000).toISOString().slice(0, 10);
+  });
 
   const [saving, setSaving] = useState(false);
   const [testResult, setTestResult] = useState<string | null>(null);
@@ -54,6 +77,11 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
   const [showOtherPass, setShowOtherPass] = useState(false);
   const [autostartBusy, setAutostartBusy] = useState(false);
 
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(snapshot.available_update);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [updateMsg, setUpdateMsg] = useState<string | null>(null);
+
   useEffect(() => {
     setForm(snapshot.settings);
   }, [snapshot.settings]);
@@ -61,6 +89,17 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
   useEffect(() => {
     setSelectedPrinterId(snapshot.selected_printer_id ?? "");
   }, [snapshot.selected_printer_id]);
+
+  useEffect(() => {
+    setUpdateInfo(snapshot.available_update);
+  }, [snapshot.available_update]);
+
+  useEffect(() => {
+    const ts = snapshot.active_group?.history_since_ts || snapshot.settings.history_since_ts;
+    if (ts > 0) {
+      setCutoffDate(new Date(ts * 1000).toISOString().slice(0, 10));
+    }
+  }, [snapshot.active_group?.history_since_ts, snapshot.settings.history_since_ts]);
 
   const withTimeout = <T,>(promise: Promise<T>, ms: number, msg: string): Promise<T> =>
     new Promise<T>((resolve, reject) => {
@@ -76,6 +115,12 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
         },
       );
     });
+
+  const handleThemeChange = (nextMode: ThemeMode, nextAccent: AccentColor) => {
+    setThemeMode(nextMode);
+    setAccent(nextAccent);
+    saveAndApplyTheme(nextMode, nextAccent);
+  };
 
   const handleSaveCloud = async (e: FormEvent) => {
     e.preventDefault();
@@ -94,7 +139,7 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
       setCloudTokenInput("");
       setCloudNotice("Token Anycubic cifrato e sincronizzato con il gruppo.");
     } catch (err) {
-      setCloudNotice(`Errore: ${err instanceof Error ? err.message : String(err)}`);
+      setCloudNotice(formatUserError(err));
     } finally {
       setCloudAction(null);
     }
@@ -127,7 +172,7 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
         setSelectedPrinterId(report.printers[0].id);
       }
     } catch (err) {
-      setCloudNotice(`Errore test Cloud: ${err instanceof Error ? err.message : String(err)}`);
+      setCloudNotice(formatUserError(err));
     } finally {
       setCloudAction(null);
     }
@@ -144,7 +189,24 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
       onUpdated({ ...snapshot, cloud_printers: list });
       setCloudNotice(`Trovate ${list.length} stampante/i su Anycubic Cloud.`);
     } catch (err) {
-      setCloudNotice(`Errore elenco stampanti: ${err instanceof Error ? err.message : String(err)}`);
+      setCloudNotice(formatUserError(err));
+    } finally {
+      setCloudAction(null);
+    }
+  };
+
+  const handleApplyCutoffDate = async () => {
+    if (!cutoffDate) return;
+    const ts = Math.floor(new Date(`${cutoffDate}T00:00:00Z`).getTime() / 1000);
+    if (!Number.isFinite(ts) || ts < 0) return;
+    setCloudAction("cutoff");
+    setCloudNotice(null);
+    try {
+      const snap = await api.setGroupHistorySince(ts);
+      onUpdated(snap);
+      setCloudNotice(`Cutoff storico condiviso aggiornato al ${cutoffDate}.`);
+    } catch (err) {
+      setCloudNotice(formatUserError(err));
     } finally {
       setCloudAction(null);
     }
@@ -159,30 +221,10 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
       onUpdated(snap);
       setTestResult("Impostazioni salvate.");
     } catch (err) {
-      setTestResult(`Errore: ${String(err)}`);
+      setTestResult(formatUserError(err));
     } finally {
       setSaving(false);
     }
-  };
-
-  const handleCopyHook = async () => {
-    await navigator.clipboard.writeText(snapshot.hook_command);
-    setCopiedHook(true);
-    setTimeout(() => setCopiedHook(false), 1800);
-  };
-
-  const handleCopyDump = async () => {
-    if (!diagReport) return;
-    await navigator.clipboard.writeText(diagReport.redacted_dump_json);
-    setCopiedDump(true);
-    setTimeout(() => setCopiedDump(false), 1800);
-  };
-
-  const handleCopyInvite = async () => {
-    if (!snapshot.active_group) return;
-    await navigator.clipboard.writeText(snapshot.active_group.invite_code);
-    setCopiedInvite(true);
-    setTimeout(() => setCopiedInvite(false), 1800);
   };
 
   const handleOtherGroupSubmit = async (e: FormEvent) => {
@@ -216,24 +258,121 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
       setShowOtherGroupForm(false);
       setGroupNotice("Gruppo attivato.");
     } catch (err) {
-      setGroupNotice(`Errore: ${String(err)}`);
+      setGroupNotice(formatUserError(err));
     } finally {
       setGroupBusy(false);
     }
   };
 
+  const handleCheckUpdates = async () => {
+    setCheckingUpdate(true);
+    setUpdateMsg(null);
+    try {
+      const info = await api.checkForUpdates();
+      setUpdateInfo(info);
+      setUpdateMsg(
+        info.update_available
+          ? `Disponibile la versione v${info.latest_version}.`
+          : `Stai già usando l'ultima versione (v${info.current_version}).`,
+      );
+    } catch (err) {
+      setUpdateMsg(formatUserError(err));
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    setInstallingUpdate(true);
+    setUpdateMsg(null);
+    try {
+      await api.installAppUpdate();
+    } catch (err) {
+      setUpdateMsg(formatUserError(err));
+      setInstallingUpdate(false);
+    }
+  };
+
+  const dirtySettings = JSON.stringify(form) !== JSON.stringify(snapshot.settings);
+
   return (
     <div className="space-y-4 text-xs">
-      {/* Group & Account Management */}
-      <section className="rounded-2xl border border-[#2E2A26] bg-[#181614] p-4 space-y-3">
+      {/* Aspetto Apple HIG */}
+      <section className="rounded-2xl apple-surface p-4 space-y-3.5">
+        <h2 className="text-[15px] font-semibold tracking-tight flex items-center gap-2">
+          <Palette className="w-4 h-4" style={{ color: "var(--accent)" }} />
+          Aspetto e Tema
+        </h2>
+
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <span style={{ color: "var(--ink-2)" }}>Modalità tema</span>
+          <div className="inline-flex rounded-xl apple-well p-0.5">
+            {(
+              [
+                { id: "system", label: "Sistema", icon: Monitor },
+                { id: "light", label: "Chiaro", icon: Sun },
+                { id: "dark", label: "Scuro", icon: Moon },
+              ] as const
+            ).map((opt) => {
+              const Icon = opt.icon;
+              const active = themeMode === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => handleThemeChange(opt.id, accent)}
+                  className="tactile-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[10px] font-medium cursor-pointer"
+                  style={{
+                    backgroundColor: active ? "var(--surface-card)" : "transparent",
+                    color: active ? "var(--ink-1)" : "var(--ink-2)",
+                    boxShadow: active ? "0 1px 2px rgba(0,0,0,0.08)" : "none",
+                  }}
+                >
+                  <Icon className="w-3.5 h-3.5" />
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <span style={{ color: "var(--ink-2)" }}>Colore accento</span>
+          <div className="flex items-center gap-2">
+            {ACCENT_OPTIONS.map((opt) => {
+              const selected = accent === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => handleThemeChange(themeMode, opt.id)}
+                  title={opt.label}
+                  aria-label={opt.label}
+                  className="tactile-btn w-6 h-6 rounded-full cursor-pointer flex items-center justify-center"
+                  style={{
+                    backgroundColor: opt.darkHex,
+                    outline: selected ? "2px solid var(--ink-1)" : "none",
+                    outlineOffset: "2px",
+                  }}
+                >
+                  {selected && <Check className="w-3.5 h-3.5 text-white" />}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      </section>
+
+      {/* Gruppo e Account */}
+      <section className="rounded-2xl apple-surface p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="min-w-0">
-            <h2 className="text-sm font-semibold text-[#F3EFEA] flex items-center gap-2">
-              <Users className="w-4 h-4 text-[#FF5C1B]" />
+            <h2 className="text-[15px] font-semibold tracking-tight flex items-center gap-2">
+              <Users className="w-4 h-4" style={{ color: "var(--accent)" }} />
               Gruppo e Account
             </h2>
             {snapshot.session_email && (
-              <p className="text-[11px] text-[#A8A095] mt-0.5 truncate">
+              <p className="text-[11px] mt-0.5 truncate" style={{ color: "var(--ink-2)" }}>
                 {snapshot.session_email}
               </p>
             )}
@@ -248,15 +387,14 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
                 try {
                   onUpdated(await api.lockGroup());
                 } catch (err) {
-                  setGroupNotice(`Errore blocco chiave: ${String(err)}`);
+                  setGroupNotice(formatUserError(err));
                 } finally {
                   setGroupBusy(false);
                 }
               }}
-              className="tactile-btn inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#0C0B0A] hover:bg-[#1E1B18] border border-[#2E2A26] text-[#E6DFD6] cursor-pointer"
-              title="Blocca la chiave E2EE su questo PC"
+              className="tactile-btn inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl apple-well font-medium cursor-pointer"
             >
-              <Lock className="w-3.5 h-3.5 text-[#E0A44B]" />
+              <Lock className="w-3.5 h-3.5" style={{ color: "var(--warn)" }} />
               Blocca chiave
             </button>
             <button
@@ -268,12 +406,13 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
                 try {
                   onUpdated(await api.authSignOut());
                 } catch (err) {
-                  setGroupNotice(`Errore disconnessione: ${String(err)}`);
+                  setGroupNotice(formatUserError(err));
                 } finally {
                   setGroupBusy(false);
                 }
               }}
-              className="tactile-btn inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#F04438]/12 hover:bg-[#F04438]/22 border border-[#F04438]/40 text-[#FCA5A5] cursor-pointer"
+              className="tactile-btn inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl font-medium cursor-pointer"
+              style={{ backgroundColor: "var(--danger-soft)", color: "var(--danger)" }}
             >
               <LogOut className="w-3.5 h-3.5" />
               Esci
@@ -282,23 +421,28 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
         </div>
 
         {snapshot.active_group && (
-          <div className="rounded-xl border border-[#2E2A26] bg-[#0C0B0A] p-3 space-y-2.5">
+          <div className="rounded-xl apple-well p-3 space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <span className="text-[11px] text-[#A8A095] block">Gruppo attivo</span>
-                <span className="text-sm font-semibold text-[#F3EFEA]">
-                  {snapshot.active_group.name}
+                <span className="text-[11px] block" style={{ color: "var(--ink-2)" }}>
+                  Gruppo attivo
                 </span>
+                <span className="text-sm font-semibold">{snapshot.active_group.name}</span>
               </div>
               <button
                 type="button"
-                onClick={handleCopyInvite}
-                className="tactile-btn inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#181614] hover:bg-[#1E1B18] border border-[#2E2A26] font-mono text-[11px] text-[#E6DFD6] cursor-pointer"
+                onClick={async () => {
+                  if (!snapshot.active_group) return;
+                  await navigator.clipboard.writeText(snapshot.active_group.invite_code);
+                  setCopiedInvite(true);
+                  setTimeout(() => setCopiedInvite(false), 1800);
+                }}
+                className="tactile-btn inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg apple-surface font-mono text-[11px] cursor-pointer"
               >
                 {copiedInvite ? (
-                  <Check className="w-3 h-3 text-[#34D399]" />
+                  <Check className="w-3 h-3" style={{ color: "var(--ok)" }} />
                 ) : (
-                  <Copy className="w-3 h-3 text-[#5BC0EB]" />
+                  <Copy className="w-3 h-3" style={{ color: "var(--accent)" }} />
                 )}
                 {copiedInvite ? "Copiato" : `Invito: ${snapshot.active_group.invite_code}`}
               </button>
@@ -306,7 +450,9 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
 
             {snapshot.groups.length > 1 && (
               <label className="block space-y-1">
-                <span className="text-[11px] text-[#A8A095]">Cambia gruppo attivo</span>
+                <span className="text-[11px]" style={{ color: "var(--ink-2)" }}>
+                  Cambia gruppo attivo
+                </span>
                 <select
                   value={snapshot.active_group.id}
                   onChange={async (e) => {
@@ -315,12 +461,12 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
                     try {
                       onUpdated(await api.switchGroup(e.target.value));
                     } catch (err) {
-                      setGroupNotice(`Errore cambio gruppo: ${String(err)}`);
+                      setGroupNotice(formatUserError(err));
                     } finally {
                       setGroupBusy(false);
                     }
                   }}
-                  className="w-full rounded-lg bg-[#181614] border border-[#2E2A26] px-2.5 py-1.5 text-[#F3EFEA]"
+                  className="w-full rounded-lg apple-surface px-2.5 py-1.5"
                 >
                   {snapshot.groups.map((g) => (
                     <option key={g.id} value={g.id}>
@@ -332,17 +478,17 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
             )}
 
             <div className="space-y-1">
-              <span className="text-[11px] text-[#A8A095] block">
+              <span className="text-[11px] block" style={{ color: "var(--ink-2)" }}>
                 Membri ({snapshot.group_members.length})
               </span>
               <div className="flex flex-wrap gap-1.5">
                 {snapshot.group_members.map((m) => (
                   <span
                     key={m.user_id}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#181614] border border-[#2E2A26] text-[11px] text-[#E6DFD6]"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full apple-surface text-[11px]"
                   >
-                    <span>{m.display_name}</span>
-                    <span className="text-[10px] font-mono uppercase text-[#A8A095]">
+                    <span className="font-medium">{m.display_name}</span>
+                    <span className="text-[10px] uppercase" style={{ color: "var(--ink-2)" }}>
                       {m.role === "owner" ? "Owner" : "Membro"}
                     </span>
                   </span>
@@ -356,37 +502,36 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
           <button
             type="button"
             onClick={() => setShowOtherGroupForm((v) => !v)}
-            className="tactile-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#1E1B18] hover:bg-[#26221E] border border-[#2E2A26] text-[#E6DFD6] cursor-pointer"
+            className="tactile-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl apple-well font-medium cursor-pointer"
           >
-            <UserPlus className="w-3.5 h-3.5 text-[#FF5C1B]" />
+            <UserPlus className="w-3.5 h-3.5" style={{ color: "var(--accent)" }} />
             Crea o Unisciti a un altro gruppo
           </button>
 
           {showOtherGroupForm && (
-            <form
-              onSubmit={handleOtherGroupSubmit}
-              className="mt-2.5 rounded-xl border border-[#2E2A26] bg-[#0C0B0A] p-3 space-y-2.5"
-            >
-              <div className="grid grid-cols-2 rounded-lg bg-[#181614] p-0.5 border border-[#2E2A26]">
+            <form onSubmit={handleOtherGroupSubmit} className="mt-2.5 rounded-xl apple-well p-3 space-y-2.5">
+              <div className="grid grid-cols-2 rounded-lg apple-surface p-0.5">
                 <button
                   type="button"
                   onClick={() => setOtherGroupMode("create")}
-                  className={`tactile-btn py-1 rounded-md font-medium cursor-pointer ${
-                    otherGroupMode === "create"
-                      ? "bg-[#FF5C1B] text-[#11100F] font-semibold"
-                      : "text-[#A8A095]"
-                  }`}
+                  className="tactile-btn py-1 rounded-md font-medium cursor-pointer"
+                  style={{
+                    backgroundColor:
+                      otherGroupMode === "create" ? "var(--accent)" : "transparent",
+                    color: otherGroupMode === "create" ? "var(--accent-fg)" : "var(--ink-2)",
+                  }}
                 >
                   Crea gruppo
                 </button>
                 <button
                   type="button"
                   onClick={() => setOtherGroupMode("join")}
-                  className={`tactile-btn py-1 rounded-md font-medium cursor-pointer ${
-                    otherGroupMode === "join"
-                      ? "bg-[#FF5C1B] text-[#11100F] font-semibold"
-                      : "text-[#A8A095]"
-                  }`}
+                  className="tactile-btn py-1 rounded-md font-medium cursor-pointer"
+                  style={{
+                    backgroundColor:
+                      otherGroupMode === "join" ? "var(--accent)" : "transparent",
+                    color: otherGroupMode === "join" ? "var(--accent-fg)" : "var(--ink-2)",
+                  }}
                 >
                   Unisciti
                 </button>
@@ -399,7 +544,7 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
                   placeholder="Nome nuovo gruppo"
                   value={otherGroupName}
                   onChange={(e) => setOtherGroupName(e.target.value)}
-                  className="w-full rounded-lg bg-[#181614] border border-[#2E2A26] px-2.5 py-1.5 text-[#F3EFEA]"
+                  className="w-full rounded-lg apple-surface px-2.5 py-1.5"
                 />
               ) : (
                 <input
@@ -408,7 +553,7 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
                   placeholder="Codice invito (es. A1B2C3D4)"
                   value={otherInviteCode}
                   onChange={(e) => setOtherInviteCode(e.target.value.toUpperCase())}
-                  className="w-full rounded-lg bg-[#181614] border border-[#2E2A26] px-2.5 py-1.5 font-mono uppercase text-[#F3EFEA]"
+                  className="w-full rounded-lg apple-surface px-2.5 py-1.5 font-mono uppercase"
                 />
               )}
 
@@ -420,7 +565,7 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
                   placeholder="Tuo nome"
                   value={otherDisplayName}
                   onChange={(e) => setOtherDisplayName(e.target.value)}
-                  className="rounded-lg bg-[#181614] border border-[#2E2A26] px-2.5 py-1.5 text-[#F3EFEA]"
+                  className="rounded-lg apple-surface px-2.5 py-1.5"
                 />
                 <div className="flex gap-1.5">
                   <input
@@ -431,12 +576,12 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
                     placeholder="Passphrase E2E"
                     value={otherPassphrase}
                     onChange={(e) => setOtherPassphrase(e.target.value)}
-                    className="flex-1 rounded-lg bg-[#181614] border border-[#2E2A26] px-2.5 py-1.5 text-[#F3EFEA]"
+                    className="flex-1 rounded-lg apple-surface px-2.5 py-1.5"
                   />
                   <button
                     type="button"
                     onClick={() => setShowOtherPass((v) => !v)}
-                    className="tactile-btn px-2 rounded-lg bg-[#181614] border border-[#2E2A26] text-[#E6DFD6] cursor-pointer"
+                    className="tactile-btn px-2 rounded-lg apple-surface cursor-pointer"
                     aria-label="Mostra o nascondi passphrase"
                   >
                     {showOtherPass ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
@@ -453,14 +598,15 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
                   placeholder="Conferma passphrase E2E"
                   value={otherConfirmPassphrase}
                   onChange={(e) => setOtherConfirmPassphrase(e.target.value)}
-                  className="w-full rounded-lg bg-[#181614] border border-[#2E2A26] px-2.5 py-1.5 text-[#F3EFEA]"
+                  className="w-full rounded-lg apple-surface px-2.5 py-1.5"
                 />
               )}
 
               <button
                 type="submit"
                 disabled={groupBusy}
-                className="tactile-btn w-full py-2 rounded-lg bg-[#FF5C1B] hover:bg-[#E54D10] disabled:opacity-50 text-[#11100F] font-semibold cursor-pointer"
+                className="tactile-btn w-full py-2 rounded-lg font-semibold cursor-pointer disabled:opacity-50"
+                style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
               >
                 {groupBusy
                   ? "Attendere..."
@@ -472,25 +618,21 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
           )}
         </div>
 
-        {groupNotice && (
-          <p className="text-xs text-[#E6DFD6] bg-[#0C0B0A] border border-[#2E2A26] rounded-xl p-2.5">
-            {groupNotice}
-          </p>
-        )}
+        {groupNotice && <p className="rounded-xl apple-well p-2.5">{groupNotice}</p>}
       </section>
 
-      {/* Anycubic Cloud Token Section */}
-      <form
-        onSubmit={handleSaveCloud}
-        className="rounded-2xl border border-[#2E2A26] bg-[#181614] p-4 space-y-3"
-      >
+      {/* Anycubic Cloud & Storico */}
+      <form onSubmit={handleSaveCloud} className="rounded-2xl apple-surface p-4 space-y-3">
         <div className="flex items-center justify-between gap-2">
-          <h2 className="text-sm font-semibold text-[#F3EFEA] flex items-center gap-2">
-            <Cloud className="w-4 h-4 text-[#FF5C1B]" />
-            Anycubic Cloud Token (condiviso E2EE)
+          <h2 className="text-[15px] font-semibold tracking-tight flex items-center gap-2">
+            <Cloud className="w-4 h-4" style={{ color: "var(--accent)" }} />
+            Anycubic Cloud e Storico (E2EE)
           </h2>
           {snapshot.anycubic_token_configured && (
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] bg-[#34D399]/15 border border-[#34D399]/40 text-[#6EE7B7]">
+            <span
+              className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-medium"
+              style={{ backgroundColor: "var(--ok-soft)", color: "var(--ok)" }}
+            >
               <ShieldCheck className="w-3 h-3" />
               Sincronizzato
             </span>
@@ -498,14 +640,14 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
         </div>
 
         {snapshot.anycubic_token_updated_at && (
-          <p className="text-[11px] text-[#A8A095]">
-            Token sincronizzato con il gruppo — aggiornato il{" "}
+          <p className="text-[11px]" style={{ color: "var(--ink-2)" }}>
+            Token condiviso aggiornato il{" "}
             {new Date(snapshot.anycubic_token_updated_at).toLocaleString("it-IT")}
           </p>
         )}
 
         <label className="block space-y-1">
-          <span className="text-[#A8A095]">
+          <span style={{ color: "var(--ink-2)" }}>
             XX-Token o mo_access_token{" "}
             {snapshot.anycubic_token_configured ? "(lascia vuoto per mantenere quello salvato)" : ""}
           </span>
@@ -519,12 +661,12 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
                   ? "•••••••••••••••••••••••• (già salvato nel gruppo)"
                   : "Incolla XX-Token oppure mo_access_token (eyJ...)"
               }
-              className="flex-1 rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-3 py-2 font-mono text-[11px] text-[#F3EFEA]"
+              className="flex-1 rounded-xl apple-well px-3 py-2 font-mono text-[11px]"
             />
             <button
               type="button"
               onClick={() => setShowToken((v) => !v)}
-              className="tactile-btn px-2.5 py-2 rounded-xl bg-[#1E1B18] hover:bg-[#26221E] border border-[#2E2A26] text-[#E6DFD6] cursor-pointer"
+              className="tactile-btn px-2.5 py-2 rounded-xl apple-well cursor-pointer"
               aria-label="Mostra o nascondi token"
             >
               {showToken ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
@@ -533,12 +675,12 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
         </label>
 
         <div className="space-y-1">
-          <span className="text-[#A8A095]">Stampante Kobra 3 associata al gruppo</span>
+          <span style={{ color: "var(--ink-2)" }}>Stampante Kobra 3 associata al gruppo</span>
           <div className="flex gap-2">
             <select
               value={selectedPrinterId}
               onChange={(e) => setSelectedPrinterId(e.target.value)}
-              className="flex-1 rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-3 py-2 text-[#F3EFEA]"
+              className="flex-1 rounded-xl apple-well px-3 py-2"
             >
               <option value="">Selezione automatica (prima Kobra 3)</option>
               {snapshot.cloud_printers.map((p) => (
@@ -551,7 +693,7 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
               type="button"
               disabled={cloudBusy}
               onClick={handleRefreshPrinters}
-              className="tactile-btn px-3 py-2 rounded-xl bg-[#1E1B18] hover:bg-[#26221E] border border-[#2E2A26] text-[#E6DFD6] disabled:opacity-50 cursor-pointer"
+              className="tactile-btn px-3 py-2 rounded-xl apple-well disabled:opacity-50 cursor-pointer"
               title="Aggiorna elenco stampanti"
             >
               <RefreshCw
@@ -565,157 +707,143 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
           <button
             type="submit"
             disabled={cloudBusy}
-            className="tactile-btn px-3.5 py-2 rounded-xl bg-[#FF5C1B] hover:bg-[#E54D10] disabled:opacity-50 text-[#11100F] font-semibold cursor-pointer"
+            className="tactile-btn px-3.5 py-2 rounded-xl font-semibold disabled:opacity-50 cursor-pointer"
+            style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
           >
-            {cloudAction === "save" ? "Salvataggio..." : "Salva & Sincronizza col gruppo"}
+            {cloudAction === "save" ? "Salvataggio..." : "Salva & Sincronizza"}
           </button>
           <button
             type="button"
             disabled={cloudBusy}
             onClick={handleTestCloud}
-            className="tactile-btn px-3.5 py-2 rounded-xl bg-[#1E1B18] hover:bg-[#26221E] border border-[#2E2A26] disabled:opacity-50 text-[#F3EFEA] font-medium cursor-pointer"
+            className="tactile-btn px-3.5 py-2 rounded-xl apple-well font-medium disabled:opacity-50 cursor-pointer"
           >
             {cloudAction === "test" ? "Test in corso..." : "Test Connessione"}
           </button>
         </div>
 
-        {cloudNotice && (
-          <p className="text-xs text-[#E6DFD6] bg-[#0C0B0A] border border-[#2E2A26] rounded-xl p-2.5">
-            {cloudNotice}
-          </p>
-        )}
+        {/* Cutoff storico Cloud condiviso */}
+        <div className="pt-2 border-t flex flex-wrap items-end justify-between gap-2" style={{ borderColor: "var(--hairline)" }}>
+          <label className="space-y-1">
+            <span className="block" style={{ color: "var(--ink-2)" }}>
+              Importa storico Cloud a partire dal
+            </span>
+            <input
+              type="date"
+              value={cutoffDate}
+              onChange={(e) => setCutoffDate(e.target.value)}
+              className="rounded-xl apple-well px-3 py-1.5 font-mono text-xs"
+            />
+          </label>
+          <button
+            type="button"
+            disabled={cloudBusy}
+            onClick={handleApplyCutoffDate}
+            className="tactile-btn px-3 py-1.5 rounded-xl apple-well font-medium disabled:opacity-50 cursor-pointer"
+          >
+            {cloudAction === "cutoff" ? "Applicazione..." : "Applica data al gruppo"}
+          </button>
+        </div>
 
-        {snapshot.cloud_printers.length > 0 && (
-          <div className="rounded-xl border border-[#2E2A26] bg-[#0C0B0A] p-3 space-y-2">
-            <div className="flex items-center justify-between text-[11px]">
-              <span className="font-medium text-[#F3EFEA]">
-                Stampante rilevata: {snapshot.cloud_printers[0].name}
-              </span>
-              <span
-                className={
-                  snapshot.cloud_printers[0].online ? "text-[#6EE7B7]" : "text-[#A8A095]"
-                }
-              >
-                {snapshot.cloud_printers[0].online ? "Online" : "Offline"}
-              </span>
-            </div>
-            {snapshot.cloud_printers[0].ace_slots.length > 0 && (
-              <div className="flex flex-wrap gap-1.5">
-                {snapshot.cloud_printers[0].ace_slots.map((sl) => (
-                  <span
-                    key={sl.slot_index}
-                    className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-[#1E1B18] border border-[#2E2A26] font-mono text-[11px] text-[#E6DFD6]"
-                  >
-                    <span
-                      className="w-2.5 h-2.5 rounded-full border border-white/20"
-                      style={{ backgroundColor: sl.loaded ? sl.color_hex : "#433D37" }}
-                    />
-                    ACE #{sl.slot_index}: {sl.loaded ? sl.material : "Vuoto"}
-                  </span>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
+        {cloudNotice && <p className="rounded-xl apple-well p-2.5">{cloudNotice}</p>}
 
-        {/* Collapsible 20-second token guide */}
-        <div className="rounded-xl border border-[#2E2A26] bg-[#0C0B0A]">
+        {/* Token Guide */}
+        <div className="rounded-xl apple-well">
           <button
             type="button"
             onClick={() => setShowTokenGuide((v) => !v)}
-            className="w-full px-3 py-2 flex items-center justify-between text-left font-medium text-[#E6DFD6] hover:text-white cursor-pointer"
+            className="w-full px-3 py-2 flex items-center justify-between text-left font-medium cursor-pointer"
           >
             <span>Come prendere il token in 20 secondi</span>
-            {showTokenGuide ? (
-              <ChevronUp className="w-3.5 h-3.5" />
-            ) : (
-              <ChevronDown className="w-3.5 h-3.5" />
-            )}
+            {showTokenGuide ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
           </button>
           {showTokenGuide && (
-            <ol className="px-3 pb-3 space-y-1.5 text-[11px] text-[#A8A095] list-decimal list-inside border-t border-[#2E2A26] pt-2">
+            <ol
+              className="px-3 pb-3 space-y-1.5 text-[11px] list-decimal list-inside border-t pt-2"
+              style={{ color: "var(--ink-2)", borderColor: "var(--hairline)" }}
+            >
               <li>
-                Apri <code className="text-[#E6DFD6]">https://cloud-universe.anycubic.com/file</code>{" "}
-                e fai login con l&apos;account condiviso.
+                Apri <code>https://cloud-universe.anycubic.com/file</code> ed effettua il login.
               </li>
+              <li>Premi F12 e apri la scheda Console.</li>
               <li>
-                Premi <kbd className="px-1 py-0.5 rounded bg-[#1E1B18] text-[#F3EFEA]">F12</kbd>{" "}
-                e apri la scheda <strong>Console</strong>.
+                Esegui <code>window.localStorage[&quot;XX-Token&quot;]</code> (o{" "}
+                <code>mo_access_token</code>) e incolla qui sopra.
               </li>
-              <li>
-                Incolla ed esegui:{" "}
-                <code className="text-[#FF5C1B]">window.localStorage[&quot;XX-Token&quot;]</code>{" "}
-                (oppure <code className="text-[#E6DFD6]">mo_access_token</code>) e copia il risultato
-                nel campo qui sopra.
-              </li>
-              <li>
-                Il tuo amico non dovrà inserire nulla: lo riceverà già cifrato appena sblocca il
-                gruppo.
-              </li>
+              <li>Il tuo amico lo riceverà già cifrato appena sblocca il gruppo.</li>
             </ol>
           )}
         </div>
 
-        {/* Redacted Cloud Diagnostic JSON */}
         {diagReport && (
           <div className="space-y-1.5 pt-1">
             <div className="flex items-center justify-between">
-              <span className="text-[11px] font-medium text-[#A8A095]">
-                Diagnostica JSON Cloud (token ed email sempre redatti)
+              <span className="text-[11px] font-medium" style={{ color: "var(--ink-2)" }}>
+                Diagnostica JSON Cloud (token ed email redatti)
               </span>
               <button
                 type="button"
-                onClick={handleCopyDump}
-                className="inline-flex items-center gap-1 text-[11px] text-[#5BC0EB] hover:underline cursor-pointer"
+                onClick={async () => {
+                  await navigator.clipboard.writeText(diagReport.redacted_dump_json);
+                  setCopiedDump(true);
+                  setTimeout(() => setCopiedDump(false), 1800);
+                }}
+                className="inline-flex items-center gap-1 text-[11px] cursor-pointer"
+                style={{ color: "var(--accent)" }}
               >
                 {copiedDump ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
                 {copiedDump ? "Copiato" : "Copia dump"}
               </button>
             </div>
-            <pre className="max-h-44 overflow-auto rounded-xl bg-[#0C0B0A] border border-[#2E2A26] p-2.5 text-[11px] font-mono text-[#A8A095]">
+            <pre
+              className="max-h-40 overflow-auto rounded-xl apple-well p-2.5 text-[11px] font-mono"
+              style={{ color: "var(--ink-2)" }}
+            >
               {diagReport.redacted_dump_json}
             </pre>
           </div>
         )}
       </form>
 
-      {/* Hook command box */}
-      <section className="rounded-2xl border border-[#2E2A26] bg-[#181614] p-4 space-y-2">
-        <div className="flex items-center justify-between">
-          <span className="font-semibold text-sm text-[#F3EFEA] flex items-center gap-2">
-            <Terminal className="w-4 h-4 text-[#FF5C1B]" />
+      {/* Post-processing Hook */}
+      <section className="rounded-2xl apple-surface p-4 space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <span className="font-semibold text-[15px] tracking-tight flex items-center gap-2">
+            <Terminal className="w-4 h-4" style={{ color: "var(--accent)" }} />
             Post-processing script Anycubic Slicer Next
           </span>
           <button
             type="button"
-            onClick={handleCopyHook}
-            className="tactile-btn inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#FF5C1B] hover:bg-[#E54D10] text-[#11100F] font-semibold cursor-pointer"
+            onClick={async () => {
+              await navigator.clipboard.writeText(snapshot.hook_command);
+              setCopiedHook(true);
+              setTimeout(() => setCopiedHook(false), 1800);
+            }}
+            className="tactile-btn inline-flex items-center gap-1 px-2.5 py-1 rounded-lg font-semibold cursor-pointer"
+            style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
           >
             {copiedHook ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
             {copiedHook ? "Copiato" : "Copia comando"}
           </button>
         </div>
-        <p className="text-[#A8A095]">
-          Incolla questo comando in Anycubic Slicer Next →{" "}
-          <em>Process → Others → Post-processing Scripts</em>.
+        <p style={{ color: "var(--ink-2)" }}>
+          Incolla in Anycubic Slicer Next → <em>Process → Others → Post-processing Scripts</em>.
         </p>
-        <code className="block w-full rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-3 py-2 font-mono text-[11px] text-[#E6DFD6] break-all">
+        <code className="block w-full rounded-xl apple-well px-3 py-2 font-mono text-[11px] break-all">
           {snapshot.hook_command}
         </code>
       </section>
 
-      {/* System (Instant Save) */}
-      <section className="rounded-2xl border border-[#2E2A26] bg-[#181614] p-4 space-y-2.5">
+      {/* Autostart */}
+      <section className="rounded-2xl apple-surface p-4 space-y-2">
         <div className="flex items-center justify-between">
-          <h2 className="text-sm font-semibold text-[#F3EFEA]">
-            Sistema (salvataggio immediato)
-          </h2>
-          <span className="text-[11px] font-mono text-[#34D399]">Attivo subito</span>
+          <h2 className="text-[15px] font-semibold tracking-tight">Sistema</h2>
+          <span className="text-[11px] font-medium" style={{ color: "var(--ok)" }}>
+            Salvataggio immediato
+          </span>
         </div>
         <label className="flex items-center justify-between gap-2 py-1 cursor-pointer">
-          <span className="text-[#E6DFD6]">
-            Avvia SpoolSplit in Tray all&apos;accesso di Windows (Autostart)
-          </span>
+          <span>Avvia SpoolSplit in Tray all&apos;accesso di Windows</span>
           <input
             type="checkbox"
             disabled={autostartBusy}
@@ -726,50 +854,50 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
               try {
                 onUpdated(await api.setAutostartEnabled(e.target.checked));
               } catch (err) {
-                setTestResult(`Errore avvio automatico: ${String(err)}`);
+                setTestResult(formatUserError(err));
               } finally {
                 setAutostartBusy(false);
               }
             }}
-            className="accent-[#FF5C1B]"
+            style={{ accentColor: "var(--accent)" }}
           />
         </label>
       </section>
 
-      {/* Slicer, Demo & Threshold Settings (Buffered form) */}
-      <form
-        onSubmit={handleSave}
-        className="rounded-2xl border border-[#2E2A26] bg-[#181614] p-4 space-y-3"
-      >
+      {/* Buffered Settings: Slicer, Telegram, Updates, Thresholds */}
+      <form onSubmit={handleSave} className="rounded-2xl apple-surface p-4 space-y-3">
         <div className="flex items-center justify-between gap-2">
-          <h2 className="text-sm font-semibold text-[#F3EFEA]">
-            Slicer, Soglie & Modalità Demo
+          <h2 className="text-[15px] font-semibold tracking-tight">
+            Slicer, Telegram & Preferenze
           </h2>
-          {JSON.stringify(form) !== JSON.stringify(snapshot.settings) && (
-            <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-[#E0A44B]/15 border border-[#E0A44B]/40 text-[#F2C374]">
+          {dirtySettings && (
+            <span
+              className="px-2 py-0.5 rounded-full text-[11px] font-medium"
+              style={{ backgroundColor: "var(--warn-soft)", color: "var(--warn)" }}
+            >
               Modifiche non salvate
             </span>
           )}
         </div>
 
         <label className="flex items-center justify-between gap-2 py-1 cursor-pointer">
-          <span className="text-[#E6DFD6]">Modalità Demo / Simulatore Kobra 3 (Mock)</span>
+          <span>Modalità Demo / Simulatore Kobra 3 (Mock)</span>
           <input
             type="checkbox"
             checked={form.use_mock_printer}
             onChange={(e) => setForm({ ...form, use_mock_printer: e.target.checked })}
-            className="accent-[#FF5C1B]"
+            style={{ accentColor: "var(--accent)" }}
           />
         </label>
 
         <div className="space-y-1">
-          <span className="text-[#A8A095]">Percorso AnycubicSlicerNext.exe</span>
+          <span style={{ color: "var(--ink-2)" }}>Percorso AnycubicSlicerNext.exe</span>
           <div className="flex gap-2">
             <input
               type="text"
               value={form.slicer_path}
               onChange={(e) => setForm({ ...form, slicer_path: e.target.value })}
-              className="flex-1 rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-3 py-2 font-mono text-[11px] text-[#F3EFEA]"
+              className="flex-1 rounded-xl apple-well px-3 py-2 font-mono text-[11px]"
             />
             <button
               type="button"
@@ -779,10 +907,10 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
                   if (found) setForm({ ...form, slicer_path: found });
                   else setTestResult("AnycubicSlicerNext.exe non trovato nei percorsi standard.");
                 } catch (err) {
-                  setTestResult(`Errore rilevamento Slicer: ${String(err)}`);
+                  setTestResult(formatUserError(err));
                 }
               }}
-              className="tactile-btn px-3 py-2 rounded-xl bg-[#1E1B18] hover:bg-[#26221E] border border-[#2E2A26] text-[#E6DFD6] cursor-pointer"
+              className="tactile-btn px-3 py-2 rounded-xl apple-well cursor-pointer"
             >
               Rileva
             </button>
@@ -790,31 +918,37 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
         </div>
 
         <label className="flex items-center justify-between gap-2 py-1 cursor-pointer">
-          <span className="text-[#E6DFD6]">
-            Chiudi automaticamente con Anycubic Slicer (Tray se stampa attiva)
-          </span>
+          <span>Chiudi automaticamente con Anycubic Slicer (Tray se stampa attiva)</span>
           <input
             type="checkbox"
             checked={form.sync_lifecycle_with_slicer}
             onChange={(e) => setForm({ ...form, sync_lifecycle_with_slicer: e.target.checked })}
-            className="accent-[#FF5C1B]"
+            style={{ accentColor: "var(--accent)" }}
           />
         </label>
 
         <label className="flex items-center justify-between gap-2 py-1 cursor-pointer">
-          <span className="text-[#E6DFD6]">
-            Ricorda chiave E2EE su questo PC (sblocco automatico al riavvio)
-          </span>
+          <span>Ricorda chiave E2EE su questo PC (sblocco automatico al riavvio)</span>
           <input
             type="checkbox"
             checked={form.remember_group_key}
             onChange={(e) => setForm({ ...form, remember_group_key: e.target.checked })}
-            className="accent-[#FF5C1B]"
+            style={{ accentColor: "var(--accent)" }}
+          />
+        </label>
+
+        <label className="flex items-center justify-between gap-2 py-1 cursor-pointer">
+          <span>Controlla automaticamente nuovi aggiornamenti su GitHub</span>
+          <input
+            type="checkbox"
+            checked={form.auto_check_updates}
+            onChange={(e) => setForm({ ...form, auto_check_updates: e.target.checked })}
+            style={{ accentColor: "var(--accent)" }}
           />
         </label>
 
         <label className="block space-y-1">
-          <span className="text-[#A8A095]">Soglia avviso bobina quasi finita (grammi)</span>
+          <span style={{ color: "var(--ink-2)" }}>Soglia avviso bobina quasi finita (grammi)</span>
           <input
             type="number"
             min={0}
@@ -827,15 +961,37 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
                 default_low_threshold_grams: Number.isFinite(parsed) ? Math.max(0, parsed) : 0,
               });
             }}
-            className="w-32 rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-3 py-2 font-mono text-[#F3EFEA] tabular-nums"
+            className="w-32 rounded-xl apple-well px-3 py-2 font-mono tabular-nums"
           />
         </label>
+
+        <div className="pt-2 border-t space-y-2" style={{ borderColor: "var(--hairline)" }}>
+          <div className="flex items-center justify-between">
+            <span className="font-medium flex items-center gap-1.5">
+              <MessageSquare className="w-3.5 h-3.5" style={{ color: "var(--partner)" }} />
+              Bot Telegram (notifiche e assegnazione rapida)
+            </span>
+            {form.telegram_chat_id && (
+              <span className="text-[11px] font-mono" style={{ color: "var(--ok)" }}>
+                Chat ID: {form.telegram_chat_id}
+              </span>
+            )}
+          </div>
+          <input
+            type="password"
+            value={form.telegram_bot_token}
+            onChange={(e) => setForm({ ...form, telegram_bot_token: e.target.value })}
+            placeholder="Bot Token (@BotFather) — poi invia /start al bot"
+            className="w-full rounded-xl apple-well px-3 py-2 font-mono text-[11px]"
+          />
+        </div>
 
         <div className="flex items-center gap-2 pt-1">
           <button
             type="submit"
             disabled={saving}
-            className="tactile-btn px-4 py-2 rounded-xl bg-[#FF5C1B] hover:bg-[#E54D10] disabled:opacity-50 text-[#11100F] font-semibold cursor-pointer"
+            className="tactile-btn px-4 py-2 rounded-xl font-semibold disabled:opacity-50 cursor-pointer"
+            style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
           >
             {saving ? "Salvataggio..." : "Salva impostazioni"}
           </button>
@@ -845,33 +1001,65 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
               try {
                 await api.launchSlicerNow();
               } catch (err) {
-                setTestResult(`Errore avvio Slicer: ${String(err)}`);
+                setTestResult(formatUserError(err));
               }
             }}
-            className="tactile-btn inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-[#1E1B18] hover:bg-[#26221E] border border-[#2E2A26] text-[#F3EFEA] cursor-pointer"
+            className="tactile-btn inline-flex items-center gap-1 px-3 py-2 rounded-xl apple-well cursor-pointer"
           >
-            <Play className="w-3.5 h-3.5 text-[#34D399]" /> Avvia Slicer
+            <Play className="w-3.5 h-3.5" style={{ color: "var(--ok)" }} /> Avvia Slicer
           </button>
         </div>
 
         {testResult && (
-          <p
-            role="status"
-            aria-live="polite"
-            className="text-xs text-[#E6DFD6] bg-[#0C0B0A] border border-[#2E2A26] rounded-xl p-2.5"
-          >
+          <p role="status" aria-live="polite" className="rounded-xl apple-well p-2.5">
             {testResult}
           </p>
         )}
       </form>
 
+      {/* Aggiornamenti GitHub Releases */}
+      <section className="rounded-2xl apple-surface p-4 space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-[15px] font-semibold tracking-tight">Aggiornamenti</h2>
+            <p className="text-[11px]" style={{ color: "var(--ink-2)" }}>
+              Versione corrente: v{updateInfo?.current_version ?? "0.1.0"}
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={checkingUpdate}
+              onClick={handleCheckUpdates}
+              className="tactile-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl apple-well font-medium disabled:opacity-50 cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${checkingUpdate ? "animate-spin" : ""}`} />
+              Controlla aggiornamenti
+            </button>
+            {updateInfo?.update_available && updateInfo.download_url && (
+              <button
+                type="button"
+                disabled={installingUpdate}
+                onClick={handleInstallUpdate}
+                className="tactile-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl font-semibold disabled:opacity-50 cursor-pointer"
+                style={{ backgroundColor: "var(--ok)", color: "#FFFFFF" }}
+              >
+                <Download className="w-3.5 h-3.5" />
+                {installingUpdate ? "Download..." : `Installa v${updateInfo.latest_version}`}
+              </button>
+            )}
+          </div>
+        </div>
+        {updateMsg && <p className="rounded-xl apple-well p-2.5">{updateMsg}</p>}
+      </section>
+
       {/* Mock simulator controls */}
       {snapshot.settings.use_mock_printer && (
-        <section className="rounded-2xl border border-[#2E2A26] bg-[#181614] p-4 space-y-2.5">
-          <h3 className="text-sm font-semibold text-[#F3EFEA]">
+        <section className="rounded-2xl apple-surface p-4 space-y-2.5">
+          <h3 className="text-[15px] font-semibold tracking-tight">
             Simulatore Kobra 3 (Demo & Test End-to-End)
           </h3>
-          <p className="text-[#A8A095]">
+          <p style={{ color: "var(--ink-2)" }}>
             Avvia una stampa bicolore simulata su ACE #1/#2, avanza i layer e prova l&apos;annullamento a metà stampa.
           </p>
           <div className="flex flex-wrap gap-2">
@@ -881,10 +1069,11 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
                 try {
                   onUpdated(await api.mockStartSamplePrint(false));
                 } catch (err) {
-                  setTestResult(`Errore simulazione: ${String(err)}`);
+                  setTestResult(formatUserError(err));
                 }
               }}
-              className="tactile-btn px-3 py-1.5 rounded-xl bg-[#FF5C1B] hover:bg-[#E54D10] text-[#11100F] font-semibold cursor-pointer"
+              className="tactile-btn px-3 py-1.5 rounded-xl font-semibold cursor-pointer"
+              style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
             >
               Avvia stampa Demo (30g + 10g)
             </button>
@@ -894,10 +1083,11 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
                 try {
                   onUpdated(await api.mockStartSamplePrint(true));
                 } catch (err) {
-                  setTestResult(`Errore simulazione: ${String(err)}`);
+                  setTestResult(formatUserError(err));
                 }
               }}
-              className="tactile-btn px-3 py-1.5 rounded-xl bg-[#F04438]/20 hover:bg-[#F04438]/30 border border-[#F04438]/40 text-[#FCA5A5] font-medium cursor-pointer"
+              className="tactile-btn px-3 py-1.5 rounded-xl font-medium cursor-pointer"
+              style={{ backgroundColor: "var(--danger-soft)", color: "var(--danger)" }}
             >
               Avvia stampa XL (65g + 15g)
             </button>
@@ -907,10 +1097,10 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
                 try {
                   await api.mockResetIdle();
                 } catch (err) {
-                  setTestResult(`Errore reset: ${String(err)}`);
+                  setTestResult(formatUserError(err));
                 }
               }}
-              className="tactile-btn px-3 py-1.5 rounded-xl bg-[#1E1B18] hover:bg-[#26221E] border border-[#2E2A26] text-[#E6DFD6] cursor-pointer"
+              className="tactile-btn px-3 py-1.5 rounded-xl apple-well cursor-pointer"
             >
               Reset Idle
             </button>

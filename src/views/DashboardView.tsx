@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from "react";
 import {
   Archive,
   ChevronDown,
@@ -11,21 +11,24 @@ import {
   Plus,
   RotateCcw,
   Scale,
+  Search,
   Trash2,
   X,
 } from "lucide-react";
 import type { BootstrapSnapshot, Spool } from "../types";
 import { api } from "../lib/tauri";
+import { formatUserError } from "../lib/errors";
 import { staggerCards } from "../lib/motion";
 import { SpoolCard } from "../components/SpoolCard";
 import { SpoolSetupModal, type SpoolModalTab } from "../components/SpoolSetupModal";
 
 interface DashboardViewProps {
   snapshot: BootstrapSnapshot;
+  viewMode: "overview" | "shelf";
   onUpdated: (snap: BootstrapSnapshot) => void;
 }
 
-export function DashboardView({ snapshot, onUpdated }: DashboardViewProps) {
+export function DashboardView({ snapshot, viewMode, onUpdated }: DashboardViewProps) {
   const gridRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -34,9 +37,13 @@ export function DashboardView({ snapshot, onUpdated }: DashboardViewProps) {
   const [modalSpool, setModalSpool] = useState<Spool | null>(null);
   const [modalAceSlot, setModalAceSlot] = useState<number | null>(1);
 
+  const [searchQuery, setSearchQuery] = useState("");
+  const [materialFilter, setMaterialFilter] = useState<string>("all");
+  const [statusFilter, setStatusFilter] = useState<"all" | "low" | "setup">("all");
+
   const [gcodePath, setGcodePath] = useState("");
   const [showGcodeInput, setShowGcodeInput] = useState(false);
-  const [showArchived, setShowArchived] = useState(false);
+  const [showArchived, setShowArchived] = useState(viewMode === "shelf");
   const [settleModalOpen, setSettleModalOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -52,6 +59,36 @@ export function DashboardView({ snapshot, onUpdated }: DashboardViewProps) {
   const shelfSpools = activeSpools.filter((s) => s.ace_slot === null);
   const archivedSpools = snapshot.spools.filter((s) => s.archived);
 
+  const availableMaterials = useMemo(() => {
+    const set = new Set<string>();
+    for (const s of activeSpools) {
+      if (s.material.trim()) set.add(s.material.trim().toUpperCase());
+    }
+    return Array.from(set).sort();
+  }, [activeSpools]);
+
+  const matchesFilter = (s: Spool): boolean => {
+    if (searchQuery.trim()) {
+      const q = searchQuery.trim().toLowerCase();
+      if (!s.name.toLowerCase().includes(q) && !s.material.toLowerCase().includes(q)) {
+        return false;
+      }
+    }
+    if (materialFilter !== "all" && s.material.trim().toUpperCase() !== materialFilter) {
+      return false;
+    }
+    if (statusFilter === "setup" && !s.needs_setup) return false;
+    if (statusFilter === "low") {
+      const myQ = s.quotas.find((q) => q.user_id === myUserId);
+      if (!myQ || myQ.remaining_grams > s.low_threshold_grams) return false;
+    }
+    return true;
+  };
+
+  const filteredShelf = shelfSpools.filter(matchesFilter);
+  const hasActiveFilter =
+    searchQuery.trim() !== "" || materialFilter !== "all" || statusFilter !== "all";
+
   const isPrinting = snapshot.telemetry.state === "printing";
   const activePrintSlots = new Set<number>(
     snapshot.active_gcode_map
@@ -60,8 +97,10 @@ export function DashboardView({ snapshot, onUpdated }: DashboardViewProps) {
   );
 
   useEffect(() => {
-    staggerCards(gridRef.current, "[data-bench-bay]");
-  }, [mountedSpools.length]);
+    if (viewMode === "overview") {
+      staggerCards(gridRef.current, "[data-bench-bay]");
+    }
+  }, [mountedSpools.length, viewMode]);
 
   useEffect(() => {
     if (!settleModalOpen) return;
@@ -90,7 +129,7 @@ export function DashboardView({ snapshot, onUpdated }: DashboardViewProps) {
       setGcodePath("");
       setShowGcodeInput(false);
     } catch (e) {
-      setErr(String(e));
+      setErr(formatUserError(e));
     }
   };
 
@@ -106,7 +145,7 @@ export function DashboardView({ snapshot, onUpdated }: DashboardViewProps) {
       onUpdated(snap);
       setShowGcodeInput(false);
     } catch (e) {
-      setErr(String(e));
+      setErr(formatUserError(e));
     } finally {
       setBusy(false);
     }
@@ -125,7 +164,7 @@ export function DashboardView({ snapshot, onUpdated }: DashboardViewProps) {
       });
       onUpdated(snap);
     } catch (e) {
-      setErr(String(e));
+      setErr(formatUserError(e));
     }
   };
 
@@ -136,7 +175,7 @@ export function DashboardView({ snapshot, onUpdated }: DashboardViewProps) {
       onUpdated(await api.settleFriendBalance(null));
       setSettleModalOpen(false);
     } catch (e) {
-      setErr(String(e));
+      setErr(formatUserError(e));
     } finally {
       setBusy(false);
     }
@@ -158,15 +197,26 @@ export function DashboardView({ snapshot, onUpdated }: DashboardViewProps) {
 
   const friendBalance = snapshot.friend_balance;
   const hasFriendDebt = friendBalance && friendBalance.per_spool_debts.length > 0;
+  const netEur = friendBalance?.net_eur_owed_to_me ?? 0;
 
   return (
     <div className="space-y-4">
       {/* Toolbar */}
-      <div className="flex items-center justify-between gap-2">
-        <h2 className="text-sm font-semibold text-[#F3EFEA] flex items-center gap-2">
-          <Layers className="w-4 h-4 text-[#FF5C1B]" />
-          Unità ACE Pro (Slot 1–4)
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
+        <h2 className="text-[17px] font-semibold tracking-tight flex items-center gap-2">
+          {viewMode === "overview" ? (
+            <>
+              <Layers className="w-4 h-4" style={{ color: "var(--accent)" }} />
+              Unità ACE Pro (Slot 1–4)
+            </>
+          ) : (
+            <>
+              <PackageOpen className="w-4 h-4" style={{ color: "var(--partner)" }} />
+              Scaffale & Archivio
+            </>
+          )}
         </h2>
+
         <div className="flex items-center gap-1.5">
           {snapshot.active_gcode_map && (
             <button
@@ -176,10 +226,11 @@ export function DashboardView({ snapshot, onUpdated }: DashboardViewProps) {
                 try {
                   onUpdated(await api.clearGcodeMap());
                 } catch (e) {
-                  setErr(String(e));
+                  setErr(formatUserError(e));
                 }
               }}
-              className="tactile-btn inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#181614] hover:bg-[#1E1B18] border border-[#2E2A26] text-xs font-medium text-[#FCA5A5] cursor-pointer"
+              className="tactile-btn inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl apple-well text-xs font-medium cursor-pointer"
+              style={{ color: "var(--danger)" }}
               title="Rimuovi G-code attivo"
             >
               <Trash2 className="w-3.5 h-3.5" />
@@ -189,15 +240,16 @@ export function DashboardView({ snapshot, onUpdated }: DashboardViewProps) {
           <button
             type="button"
             onClick={() => setShowGcodeInput((v) => !v)}
-            className="tactile-btn inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#181614] hover:bg-[#1E1B18] border border-[#2E2A26] text-xs font-medium text-[#E6DFD6] cursor-pointer"
+            className="tactile-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl apple-well text-xs font-medium cursor-pointer"
           >
-            <FileCode2 className="w-3.5 h-3.5 text-[#5BC0EB]" />
-            G-code
+            <FileCode2 className="w-3.5 h-3.5" style={{ color: "var(--partner)" }} />
+            Verifica G-code
           </button>
           <button
             type="button"
-            onClick={() => openNewSpoolModal(1)}
-            className="tactile-btn inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#FF5C1B] hover:bg-[#E54D10] text-xs font-semibold text-[#11100F] cursor-pointer"
+            onClick={() => openNewSpoolModal(viewMode === "shelf" ? null : 1)}
+            className="tactile-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold cursor-pointer"
+            style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
           >
             <Plus className="w-3.5 h-3.5" />
             Nuova bobina
@@ -205,26 +257,106 @@ export function DashboardView({ snapshot, onUpdated }: DashboardViewProps) {
         </div>
       </div>
 
+      {/* Search & Filter Bar */}
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="relative flex-1 min-w-[200px]">
+          <Search
+            className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+            style={{ color: "var(--ink-3)" }}
+          />
+          <input
+            type="search"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Cerca bobina per nome o materiale..."
+            className="w-full rounded-xl apple-well pl-8 pr-3 py-1.5 text-xs"
+          />
+        </div>
+
+        <div className="flex items-center gap-1.5 overflow-x-auto">
+          <button
+            type="button"
+            onClick={() => {
+              setMaterialFilter("all");
+              setStatusFilter("all");
+            }}
+            className="tactile-btn px-2.5 py-1 rounded-full text-[11px] font-medium cursor-pointer shrink-0"
+            style={{
+              backgroundColor:
+                materialFilter === "all" && statusFilter === "all"
+                  ? "var(--accent)"
+                  : "var(--surface-well)",
+              color:
+                materialFilter === "all" && statusFilter === "all"
+                  ? "var(--accent-fg)"
+                  : "var(--ink-2)",
+            }}
+          >
+            Tutte
+          </button>
+          {availableMaterials.map((mat) => (
+            <button
+              key={mat}
+              type="button"
+              onClick={() => setMaterialFilter(materialFilter === mat ? "all" : mat)}
+              className="tactile-btn px-2.5 py-1 rounded-full text-[11px] font-medium cursor-pointer shrink-0"
+              style={{
+                backgroundColor:
+                  materialFilter === mat ? "var(--accent)" : "var(--surface-well)",
+                color: materialFilter === mat ? "var(--accent-fg)" : "var(--ink-2)",
+              }}
+            >
+              {mat}
+            </button>
+          ))}
+          <button
+            type="button"
+            onClick={() => setStatusFilter(statusFilter === "low" ? "all" : "low")}
+            className="tactile-btn px-2.5 py-1 rounded-full text-[11px] font-medium cursor-pointer shrink-0"
+            style={{
+              backgroundColor:
+                statusFilter === "low" ? "var(--danger)" : "var(--surface-well)",
+              color: statusFilter === "low" ? "#FFFFFF" : "var(--ink-2)",
+            }}
+          >
+            Sotto soglia
+          </button>
+          <button
+            type="button"
+            onClick={() => setStatusFilter(statusFilter === "setup" ? "all" : "setup")}
+            className="tactile-btn px-2.5 py-1 rounded-full text-[11px] font-medium cursor-pointer shrink-0"
+            style={{
+              backgroundColor:
+                statusFilter === "setup" ? "var(--warn)" : "var(--surface-well)",
+              color: statusFilter === "setup" ? "#FFFFFF" : "var(--ink-2)",
+            }}
+          >
+            Da calibrare
+          </button>
+        </div>
+      </div>
+
       {showGcodeInput && (
-        <div className="rounded-xl border border-[#2E2A26] bg-[#181614] p-3 space-y-2">
-          <form onSubmit={handleLoadGcode} className="flex items-center gap-2">
+        <div className="rounded-2xl apple-surface p-3.5 space-y-2">
+          <form onSubmit={handleLoadGcode} className="flex flex-wrap items-center gap-2">
             <input
               type="text"
               value={gcodePath}
               onChange={(e) => setGcodePath(e.target.value)}
-              placeholder="Incolla percorso file .gcode per controllo pre-stampa..."
-              className="flex-1 rounded-lg bg-[#0C0B0A] border border-[#2E2A26] px-2.5 py-1.5 text-xs font-mono text-[#F3EFEA]"
+              placeholder="Incolla percorso file .gcode o .gcode.3mf per controllo pre-stampa..."
+              className="flex-1 min-w-[220px] rounded-xl apple-well px-3 py-1.5 text-xs font-mono"
             />
             <button
               type="submit"
-              className="tactile-btn px-3 py-1.5 rounded-lg bg-[#5BC0EB] text-[#11100F] text-xs font-semibold cursor-pointer"
+              className="tactile-btn px-3 py-1.5 rounded-xl text-xs font-semibold cursor-pointer"
+              style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
             >
               Verifica
             </button>
             <input
               ref={fileInputRef}
               type="file"
-              accept=".gcode,.gco"
+              accept=".gcode,.gco,.3mf"
               onChange={handleFileInputChange}
               className="hidden"
             />
@@ -232,9 +364,9 @@ export function DashboardView({ snapshot, onUpdated }: DashboardViewProps) {
               type="button"
               disabled={busy}
               onClick={() => fileInputRef.current?.click()}
-              className="tactile-btn inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#1E1B18] hover:bg-[#26221E] border border-[#2E2A26] text-xs text-[#E6DFD6] cursor-pointer"
+              className="tactile-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl apple-well text-xs font-medium cursor-pointer"
             >
-              <FolderOpen className="w-3.5 h-3.5 text-[#FF5C1B]" />
+              <FolderOpen className="w-3.5 h-3.5" style={{ color: "var(--accent)" }} />
               Sfoglia
             </button>
           </form>
@@ -243,22 +375,38 @@ export function DashboardView({ snapshot, onUpdated }: DashboardViewProps) {
 
       {/* Friend Balance / Overage Tracking */}
       {hasFriendDebt && (
-        <div className="rounded-2xl border border-[#F04438]/50 bg-[#F04438]/10 p-3.5 flex flex-wrap items-center justify-between gap-2.5 text-xs">
+        <div
+          className="rounded-2xl border p-3.5 flex flex-wrap items-center justify-between gap-2.5 text-xs"
+          style={{
+            backgroundColor: "var(--danger-soft)",
+            borderColor: "var(--danger)",
+          }}
+        >
           <div className="space-y-0.5 min-w-0">
-            <div className="flex items-center gap-1.5 font-semibold text-[#FECACA]">
-              <Scale className="w-4 h-4 text-[#F04438] shrink-0" />
+            <div className="flex items-center gap-1.5 font-semibold" style={{ color: "var(--danger)" }}>
+              <Scale className="w-4 h-4 shrink-0" />
               <span>Saldo tra amici:</span>
-              <span className="font-mono tabular-nums text-[#F04438]">
+              <span className="tabular-nums">
                 {friendBalance.net_grams_owed_to_me < 0
                   ? `Devi ${Math.abs(friendBalance.net_grams_owed_to_me).toFixed(1)}g a ${partnerName}`
                   : friendBalance.net_grams_owed_to_me > 0
                     ? `${partnerName} ti deve ${friendBalance.net_grams_owed_to_me.toFixed(1)}g`
                     : "Debiti incrociati in pari"}
+                {Math.abs(netEur) >= 0.01 && (
+                  <span className="ml-1.5 font-semibold">
+                    (€{Math.abs(netEur).toFixed(2)})
+                  </span>
+                )}
               </span>
             </div>
-            <p className="text-[11px] text-[#FCA5A5]/90 truncate">
+            <p className="text-[11px] truncate" style={{ color: "var(--ink-2)" }}>
               {friendBalance.per_spool_debts
-                .map((d) => `${d.spool_name}: -${d.amount_grams.toFixed(1)}g`)
+                .map(
+                  (d) =>
+                    `${d.spool_name}: -${d.amount_grams.toFixed(1)}g${
+                      d.amount_eur ? ` (€${d.amount_eur.toFixed(2)})` : ""
+                    }`,
+                )
                 .join(" · ")}
             </p>
           </div>
@@ -266,7 +414,8 @@ export function DashboardView({ snapshot, onUpdated }: DashboardViewProps) {
             type="button"
             disabled={busy}
             onClick={() => setSettleModalOpen(true)}
-            className="tactile-btn px-3 py-1.5 rounded-lg bg-[#F04438] hover:bg-[#DC2626] disabled:opacity-50 text-white font-semibold shrink-0 cursor-pointer"
+            className="tactile-btn px-3 py-1.5 rounded-xl font-semibold shrink-0 cursor-pointer disabled:opacity-50"
+            style={{ backgroundColor: "var(--danger)", color: "#FFFFFF" }}
           >
             Compensa quota
           </button>
@@ -276,94 +425,121 @@ export function DashboardView({ snapshot, onUpdated }: DashboardViewProps) {
       {err && (
         <div
           role="alert"
-          className="rounded-lg border border-[#F04438]/40 bg-[#F04438]/10 p-2.5 text-xs text-[#FECACA]"
+          className="rounded-xl border p-3 text-xs"
+          style={{
+            backgroundColor: "var(--danger-soft)",
+            borderColor: "var(--danger)",
+            color: "var(--danger)",
+          }}
         >
           {err}
         </div>
       )}
 
-      {/* 4 ACE Pro Physical Bays (2x2 on desktop, 1-col narrow) */}
-      <div ref={gridRef} className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-        {[1, 2, 3, 4].map((slotNum) => {
-          const spool = mountedSpools.find((s) => s.ace_slot === slotNum);
-          if (spool) {
+      {/* ACE Pro 4 Bays (Overview mode) */}
+      {viewMode === "overview" && (
+        <div ref={gridRef} className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+          {[1, 2, 3, 4].map((slotNum) => {
+            const spool = mountedSpools.find((s) => s.ace_slot === slotNum);
+            if (spool) {
+              if (hasActiveFilter && !matchesFilter(spool)) return null;
+              return (
+                <div key={spool.id} data-bench-bay>
+                  <SpoolCard
+                    spool={spool}
+                    myUserId={myUserId}
+                    isPrintingSlot={isPrinting && activePrintSlots.has(slotNum)}
+                    onOpenModal={openEditSpoolModal}
+                    onQuickConfirmNew={handleQuickConfirmNew}
+                    onMountSlot={async (spoolId, slot) => {
+                      setErr(null);
+                      try {
+                        onUpdated(await api.mountSpoolToAce(spoolId, slot));
+                      } catch (e) {
+                        setErr(formatUserError(e));
+                      }
+                    }}
+                    onArchive={async (spoolId, archived) => {
+                      setErr(null);
+                      try {
+                        onUpdated(await api.archiveSpool(spoolId, archived));
+                      } catch (e) {
+                        setErr(formatUserError(e));
+                      }
+                    }}
+                  />
+                </div>
+              );
+            }
+
+            if (hasActiveFilter) return null;
+
             return (
-              <div key={spool.id} data-bench-bay>
-                <SpoolCard
-                  spool={spool}
-                  myUserId={myUserId}
-                  isPrintingSlot={isPrinting && activePrintSlots.has(slotNum)}
-                  onOpenModal={openEditSpoolModal}
-                  onQuickConfirmNew={handleQuickConfirmNew}
-                  onMountSlot={async (spoolId, slot) => {
-                    setErr(null);
-                    try {
-                      onUpdated(await api.mountSpoolToAce(spoolId, slot));
-                    } catch (e) {
-                      setErr(String(e));
-                    }
-                  }}
-                  onArchive={async (spoolId, archived) => {
-                    setErr(null);
-                    try {
-                      onUpdated(await api.archiveSpool(spoolId, archived));
-                    } catch (e) {
-                      setErr(String(e));
-                    }
-                  }}
-                />
+              <div
+                key={`empty-slot-${slotNum}`}
+                data-bench-bay
+                className="rounded-2xl border border-dashed p-4 flex items-center justify-between gap-2 text-xs"
+                style={{
+                  backgroundColor: "var(--surface-card)",
+                  borderColor: "var(--hairline-strong)",
+                }}
+              >
+                <div className="flex items-center gap-3">
+                  <div className="w-11 h-11 rounded-full apple-well flex items-center justify-center shrink-0">
+                    <Disc className="w-4 h-4" style={{ color: "var(--ink-3)" }} />
+                  </div>
+                  <div>
+                    <span className="font-mono font-semibold block">ACE 0{slotNum}</span>
+                    <span className="text-[11px]" style={{ color: "var(--ink-2)" }}>
+                      Alloggiamento vuoto
+                    </span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => openNewSpoolModal(slotNum)}
+                  className="tactile-btn inline-flex items-center gap-1 px-3 py-1.5 rounded-xl apple-well font-medium cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" style={{ color: "var(--accent)" }} />
+                  Carica
+                </button>
               </div>
             );
-          }
+          })}
+        </div>
+      )}
 
-          return (
-            <div
-              key={`empty-slot-${slotNum}`}
-              data-bench-bay
-              className="rounded-2xl border border-dashed border-[#2E2A26] bg-[#181614] p-3.5 flex items-center justify-between gap-2 text-xs"
-            >
-              <div className="flex items-center gap-2.5 text-[#A8A095]">
-                <div className="w-10 h-10 rounded-full border border-dashed border-[#37322D] bg-[#0C0B0A] flex items-center justify-center shrink-0">
-                  <Disc className="w-4 h-4 text-[#908980]" />
-                </div>
-                <div>
-                  <span className="font-mono font-semibold text-[#F3EFEA] block">
-                    ACE 0{slotNum}
-                  </span>
-                  <span className="text-[11px] text-[#A8A095]">Alloggiamento vuoto</span>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => openNewSpoolModal(slotNum)}
-                className="tactile-btn inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#1E1B18] hover:bg-[#26221E] border border-[#2E2A26] text-[#E6DFD6] cursor-pointer"
-              >
-                <Plus className="w-3.5 h-3.5 text-[#FF5C1B]" /> Carica
-              </button>
-            </div>
-          );
-        })}
-      </div>
-
-      {/* Shelf / Memory tray for removed spools */}
-      <section className="space-y-2.5 pt-2 border-t border-[#2E2A26]">
+      {/* Shelf / Memory tray */}
+      <section
+        className={`space-y-3 ${viewMode === "overview" ? "pt-3 border-t" : ""}`}
+        style={{ borderColor: "var(--hairline)" }}
+      >
         <div className="flex items-center justify-between">
-          <h2 className="text-sm font-semibold text-[#F3EFEA] flex items-center gap-2">
-            <PackageOpen className="w-4 h-4 text-[#5BC0EB]" />
-            In Scaffale · Memoria ({shelfSpools.length})
-          </h2>
-          <span className="text-[11px] text-[#A8A095]">
+          <h3 className="text-[15px] font-semibold tracking-tight flex items-center gap-2">
+            <PackageOpen className="w-4 h-4" style={{ color: "var(--partner)" }} />
+            In Scaffale · Memoria ({filteredShelf.length})
+          </h3>
+          <span className="text-xs" style={{ color: "var(--ink-2)" }}>
             Bobine tolte con filamento residuo
           </span>
         </div>
 
-        {shelfSpools.length === 0 ? (
-          <div className="rounded-2xl border border-dashed border-[#2E2A26] bg-[#181614] p-4 text-center text-xs text-[#A8A095]">
-            Quando togli una bobina dall&apos;ACE Pro con filamento rimasto, comparirà qui con le quote intatte.
+        {filteredShelf.length === 0 ? (
+          <div
+            className="rounded-2xl border border-dashed p-5 text-center text-xs"
+            style={{
+              backgroundColor: "var(--surface-card)",
+              borderColor: "var(--hairline-strong)",
+              color: "var(--ink-2)",
+            }}
+          >
+            {hasActiveFilter
+              ? "Nessuna bobina in scaffale corrisponde ai filtri."
+              : "Quando togli una bobina dall'ACE Pro con filamento rimasto, comparirà qui con le quote intatte."}
           </div>
         ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            {shelfSpools.map((spool) => (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+            {filteredShelf.map((spool) => (
               <SpoolCard
                 key={spool.id}
                 spool={spool}
@@ -375,7 +551,7 @@ export function DashboardView({ snapshot, onUpdated }: DashboardViewProps) {
                   try {
                     onUpdated(await api.mountSpoolToAce(spoolId, slot));
                   } catch (e) {
-                    setErr(String(e));
+                    setErr(formatUserError(e));
                   }
                 }}
                 onArchive={async (spoolId, archived) => {
@@ -383,7 +559,7 @@ export function DashboardView({ snapshot, onUpdated }: DashboardViewProps) {
                   try {
                     onUpdated(await api.archiveSpool(spoolId, archived));
                   } catch (e) {
-                    setErr(String(e));
+                    setErr(formatUserError(e));
                   }
                 }}
               />
@@ -392,23 +568,20 @@ export function DashboardView({ snapshot, onUpdated }: DashboardViewProps) {
         )}
       </section>
 
-      {/* Collapsible Archived Spools section */}
+      {/* Collapsible Archived Spools */}
       {archivedSpools.length > 0 && (
-        <section className="space-y-2 pt-2 border-t border-[#2E2A26]">
+        <section className="space-y-2 pt-3 border-t" style={{ borderColor: "var(--hairline)" }}>
           <button
             type="button"
             onClick={() => setShowArchived((v) => !v)}
-            className="w-full flex items-center justify-between text-xs font-medium text-[#A8A095] hover:text-[#F3EFEA] py-1 cursor-pointer"
+            className="w-full flex items-center justify-between text-xs font-medium py-1 cursor-pointer"
+            style={{ color: "var(--ink-2)" }}
           >
             <span className="inline-flex items-center gap-2">
               <Archive className="w-3.5 h-3.5" />
               Bobine archiviate ({archivedSpools.length})
             </span>
-            {showArchived ? (
-              <ChevronUp className="w-4 h-4" />
-            ) : (
-              <ChevronDown className="w-4 h-4" />
-            )}
+            {showArchived ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
           </button>
 
           {showArchived && (
@@ -418,18 +591,19 @@ export function DashboardView({ snapshot, onUpdated }: DashboardViewProps) {
                 return (
                   <div
                     key={spool.id}
-                    className="rounded-xl border border-[#2E2A26] bg-[#181614] px-3 py-2.5 flex items-center justify-between gap-2 text-xs"
+                    className="rounded-xl apple-surface px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs"
                   >
                     <div className="flex items-center gap-2.5 min-w-0">
                       <span
-                        className="w-3 h-3 rounded-full border border-white/20 shrink-0"
-                        style={{ backgroundColor: spool.color_hex }}
+                        className="w-3 h-3 rounded-full border shrink-0"
+                        style={{
+                          backgroundColor: spool.color_hex,
+                          borderColor: "var(--hairline-strong)",
+                        }}
                       />
                       <div className="min-w-0">
-                        <span className="font-medium text-[#F3EFEA] truncate block">
-                          {spool.name}
-                        </span>
-                        <span className="font-mono text-[11px] text-[#A8A095] tabular-nums">
+                        <span className="font-medium truncate block">{spool.name}</span>
+                        <span className="text-[11px] tabular-nums" style={{ color: "var(--ink-2)" }}>
                           {spool.material} · Residui {rem.toFixed(1)}g
                         </span>
                       </div>
@@ -441,12 +615,12 @@ export function DashboardView({ snapshot, onUpdated }: DashboardViewProps) {
                         try {
                           onUpdated(await api.archiveSpool(spool.id, false));
                         } catch (e) {
-                          setErr(String(e));
+                          setErr(formatUserError(e));
                         }
                       }}
-                      className="tactile-btn inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#1E1B18] hover:bg-[#26221E] border border-[#2E2A26] text-[#E6DFD6] shrink-0 cursor-pointer"
+                      className="tactile-btn inline-flex items-center gap-1 px-2.5 py-1 rounded-lg apple-well shrink-0 cursor-pointer"
                     >
-                      <RotateCcw className="w-3 h-3 text-[#34D399]" />
+                      <RotateCcw className="w-3 h-3" style={{ color: "var(--ok)" }} />
                       Ripristina
                     </button>
                   </div>
@@ -459,7 +633,7 @@ export function DashboardView({ snapshot, onUpdated }: DashboardViewProps) {
 
       {settleModalOpen && hasFriendDebt && (
         <div
-          className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
           onClick={(e) => {
             if (e.target === e.currentTarget && !busy) setSettleModalOpen(false);
           }}
@@ -470,30 +644,31 @@ export function DashboardView({ snapshot, onUpdated }: DashboardViewProps) {
             aria-modal="true"
             aria-labelledby="settle-dialog-title"
             tabIndex={-1}
-            className="w-full max-w-md rounded-2xl border border-[#2E2A26] bg-[#181614] p-4 space-y-3.5 text-xs focus:outline-none"
+            className="w-full max-w-md rounded-2xl apple-sheet p-5 space-y-3.5 text-xs focus:outline-none"
           >
             <div className="flex items-center justify-between gap-2">
               <h3
                 id="settle-dialog-title"
-                className="text-sm font-semibold text-[#F3EFEA] flex items-center gap-2"
+                className="text-[15px] font-semibold flex items-center gap-2"
               >
-                <Scale className="w-4 h-4 text-[#F04438]" />
+                <Scale className="w-4 h-4" style={{ color: "var(--danger)" }} />
                 Conferma compensazione quote
               </h3>
               <button
                 type="button"
                 disabled={busy}
                 onClick={() => setSettleModalOpen(false)}
-                className="tactile-btn p-1.5 rounded-lg text-[#A8A095] hover:text-[#F3EFEA] cursor-pointer"
+                className="tactile-btn p-1.5 rounded-lg cursor-pointer"
+                style={{ color: "var(--ink-2)" }}
                 aria-label="Chiudi"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <p className="text-[#A8A095]">
+            <p style={{ color: "var(--ink-2)" }}>
               Verranno registrati log cifrati di compensazione per riequilibrare le quote sforate:
             </p>
-            <ul className="space-y-1.5 rounded-xl border border-[#2E2A26] bg-[#0C0B0A] p-3">
+            <ul className="space-y-1.5 rounded-xl apple-well p-3">
               {friendBalance.per_spool_debts.map((d) => {
                 const debtorName =
                   snapshot.group_members.find((m) => m.user_id === d.debtor_user_id)
@@ -504,11 +679,12 @@ export function DashboardView({ snapshot, onUpdated }: DashboardViewProps) {
                 return (
                   <li
                     key={d.spool_id}
-                    className="flex items-center justify-between gap-2 font-mono tabular-nums"
+                    className="flex items-center justify-between gap-2 tabular-nums"
                   >
-                    <span className="text-[#E6DFD6] truncate">{d.spool_name}</span>
-                    <span className="text-[#FCA5A5] shrink-0">
+                    <span className="truncate font-medium">{d.spool_name}</span>
+                    <span className="shrink-0 font-medium" style={{ color: "var(--danger)" }}>
                       {debtorName} → {creditorName}: {d.amount_grams.toFixed(1)}g
+                      {d.amount_eur ? ` (€${d.amount_eur.toFixed(2)})` : ""}
                     </span>
                   </li>
                 );
@@ -519,7 +695,7 @@ export function DashboardView({ snapshot, onUpdated }: DashboardViewProps) {
                 type="button"
                 disabled={busy}
                 onClick={() => setSettleModalOpen(false)}
-                className="tactile-btn flex-1 py-2 rounded-xl bg-[#0C0B0A] border border-[#2E2A26] text-[#E6DFD6] cursor-pointer"
+                className="tactile-btn flex-1 py-2 rounded-xl apple-well font-medium cursor-pointer"
               >
                 Annulla
               </button>
@@ -527,7 +703,8 @@ export function DashboardView({ snapshot, onUpdated }: DashboardViewProps) {
                 type="button"
                 disabled={busy}
                 onClick={handleSettleBalance}
-                className="tactile-btn flex-1 py-2 rounded-xl bg-[#F04438] hover:bg-[#DC2626] disabled:opacity-50 text-white font-semibold cursor-pointer"
+                className="tactile-btn flex-1 py-2 rounded-xl font-semibold cursor-pointer disabled:opacity-50"
+                style={{ backgroundColor: "var(--danger)", color: "#FFFFFF" }}
               >
                 {busy ? "Registrazione..." : "Conferma compensazione"}
               </button>

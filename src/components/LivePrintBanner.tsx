@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import type { BootstrapSnapshot, PrintAssignment } from "../types";
 import { api } from "../lib/tauri";
+import { formatUserError } from "../lib/errors";
 import { animateScaleX } from "../lib/motion";
 import { AnimatedGrams } from "./AnimatedGrams";
 
@@ -81,40 +82,44 @@ export function LivePrintBanner({
       case "printing":
         return {
           label: "In stampa",
-          dot: "bg-[#FF5C1B]",
-          cls: "bg-[#FF5C1B]/15 text-[#FF8A5C] border-[#FF5C1B]/45",
+          dot: "var(--accent)",
+          bg: "var(--accent-soft)",
+          fg: "var(--accent)",
         };
       case "paused":
         return {
           label: "In pausa",
-          dot: "bg-[#E0A44B]",
-          cls: "bg-[#E0A44B]/15 text-[#F2C374] border-[#E0A44B]/45",
+          dot: "var(--warn)",
+          bg: "var(--warn-soft)",
+          fg: "var(--warn)",
         };
       case "completed":
         return {
           label: "Completata",
-          dot: "bg-[#34D399]",
-          cls: "bg-[#34D399]/15 text-[#6EE7B7] border-[#34D399]/40",
+          dot: "var(--ok)",
+          bg: "var(--ok-soft)",
+          fg: "var(--ok)",
         };
       case "cancelled":
         return {
           label: "Annullata",
-          dot: "bg-[#F04438]",
-          cls: "bg-[#F04438]/15 text-[#FCA5A5] border-[#F04438]/40",
+          dot: "var(--danger)",
+          bg: "var(--danger-soft)",
+          fg: "var(--danger)",
         };
       case "idle":
         return {
           label: printerOnline ? "Collegata" : "Pronta",
-          dot: "bg-[#34D399]",
-          cls: "bg-[#34D399]/12 text-[#6EE7B7] border-[#34D399]/35",
+          dot: "var(--ok)",
+          bg: "var(--ok-soft)",
+          fg: "var(--ok)",
         };
       default:
         return {
           label: printerOnline ? "Collegata" : "Offline",
-          dot: printerOnline ? "bg-[#34D399]" : "bg-[#787168]",
-          cls: printerOnline
-            ? "bg-[#34D399]/12 text-[#6EE7B7] border-[#34D399]/35"
-            : "bg-[#0C0B0A] text-[#A8A095] border-[#2E2A26]",
+          dot: printerOnline ? "var(--ok)" : "var(--ink-3)",
+          bg: printerOnline ? "var(--ok-soft)" : "var(--surface-well)",
+          fg: printerOnline ? "var(--ok)" : "var(--ink-2)",
         };
     }
   })();
@@ -158,7 +163,7 @@ export function LivePrintBanner({
       });
       onUpdated(snap);
     } catch (e) {
-      setSyncErr(e instanceof Error ? e.message : String(e));
+      setSyncErr(formatUserError(e));
     } finally {
       setSyncingAce(false);
     }
@@ -172,43 +177,49 @@ export function LivePrintBanner({
   };
 
   return (
-    <section className="rounded-2xl border border-[#2E2A26] bg-[#181614] p-3.5 space-y-3">
-      {/* Row 1: Hardware Identity + LED + ACE Sync + Invite */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2 min-w-0">
-          <div className="w-7 h-7 rounded-lg bg-[#0C0B0A] border border-[#2E2A26] flex items-center justify-center shrink-0">
-            <Printer className="w-3.5 h-3.5 text-[#FF5C1B]" />
+    <section className="rounded-2xl apple-surface p-4 space-y-3.5">
+      {/* Hardware Identity + Status Pill + Actions */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="w-8 h-8 rounded-xl apple-well flex items-center justify-center shrink-0">
+            <Printer className="w-4 h-4" style={{ color: "var(--accent)" }} />
           </div>
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <span className="text-sm font-semibold text-[#F3EFEA] truncate">
-                {printerName}
-              </span>
-              {telemetry.is_mock && (
-                <span className="px-1.5 py-0.5 text-[10px] font-mono uppercase rounded bg-[#5BC0EB]/15 text-[#7AD0F2] border border-[#5BC0EB]/35">
-                  Demo
-                </span>
-              )}
+          <div className="min-w-0 flex items-center gap-2 flex-wrap">
+            <span className="text-[15px] font-semibold tracking-tight truncate">
+              {printerName}
+            </span>
+            {telemetry.is_mock && (
               <span
-                className={`inline-flex items-center gap-1.5 px-2 py-0.5 text-[11px] font-medium rounded-full border ${stateBadge.cls}`}
+                className="px-2 py-0.5 text-[10px] font-semibold uppercase rounded-full"
+                style={{ backgroundColor: "var(--partner-soft)", color: "var(--partner)" }}
               >
-                <span className={`w-1.5 h-1.5 rounded-full ${stateBadge.dot}`} />
-                {stateBadge.label}
+                Demo
               </span>
-            </div>
+            )}
+            <span
+              className="inline-flex items-center gap-1.5 px-2.5 py-0.5 text-[11px] font-medium rounded-full"
+              style={{ backgroundColor: stateBadge.bg, color: stateBadge.fg }}
+            >
+              <span
+                className="w-1.5 h-1.5 rounded-full"
+                style={{ backgroundColor: stateBadge.dot }}
+              />
+              {stateBadge.label}
+            </span>
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
             disabled={syncingAce}
             onClick={handleSyncAce}
-            className="tactile-btn inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#1E1B18] hover:bg-[#26221E] border border-[#2E2A26] text-xs font-medium text-[#F3EFEA] disabled:opacity-50 cursor-pointer"
+            className="tactile-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl apple-well text-xs font-medium disabled:opacity-50 cursor-pointer"
             title="Sincronizza slot ACE Pro e stato stampante"
           >
             <RefreshCw
-              className={`w-3.5 h-3.5 text-[#FF5C1B] ${syncingAce ? "animate-spin" : ""}`}
+              className={`w-3.5 h-3.5 ${syncingAce ? "animate-spin" : ""}`}
+              style={{ color: "var(--accent)" }}
             />
             Sincronizza ACE
           </button>
@@ -217,13 +228,13 @@ export function LivePrintBanner({
             <button
               type="button"
               onClick={copyInvite}
-              className="tactile-btn inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#0C0B0A] hover:bg-[#1E1B18] border border-[#2E2A26] font-mono text-[11px] text-[#E6DFD6] cursor-pointer"
+              className="tactile-btn inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl apple-well font-mono text-[11px] cursor-pointer"
               title="Copia codice invito gruppo"
             >
               {copiedCode ? (
-                <Check className="w-3 h-3 text-[#34D399]" />
+                <Check className="w-3 h-3" style={{ color: "var(--ok)" }} />
               ) : (
-                <Copy className="w-3 h-3 text-[#5BC0EB]" />
+                <Copy className="w-3 h-3" style={{ color: "var(--ink-2)" }} />
               )}
               {copiedCode ? "Copiato" : snapshot.active_group.invite_code}
             </button>
@@ -231,75 +242,93 @@ export function LivePrintBanner({
         </div>
       </div>
 
-      {/* Row 2: Compact Bench Telemetry Readout */}
-      <div className="grid grid-cols-3 gap-2 rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-3 py-2 text-xs">
+      {/* Summary Strip */}
+      <div className="grid grid-cols-3 gap-2 rounded-xl apple-well px-3.5 py-2.5 text-xs">
         <div className="min-w-0">
-          <span className="text-[11px] text-[#A8A095] block">Tuo residuo</span>
+          <span className="text-[11px] block" style={{ color: "var(--ink-2)" }}>
+            Tuo residuo
+          </span>
           <AnimatedGrams
             value={myTotalGrams}
             decimals={0}
-            className="text-sm font-semibold text-[#FF5C1B]"
+            className="text-[15px] font-semibold"
           />
         </div>
-        <div className="min-w-0 border-l border-[#2E2A26] pl-2.5">
-          <span className="text-[11px] text-[#A8A095] block truncate">
+        <div
+          className="min-w-0 border-l pl-3"
+          style={{ borderColor: "var(--hairline)" }}
+        >
+          <span className="text-[11px] block truncate" style={{ color: "var(--ink-2)" }}>
             Quota {partnerName}
           </span>
-          <AnimatedGrams
-            value={partnerTotalGrams}
-            decimals={0}
-            className="text-sm font-semibold text-[#5BC0EB]"
-          />
+          <span style={{ color: "var(--partner)" }}>
+            <AnimatedGrams
+              value={partnerTotalGrams}
+              decimals={0}
+              className="text-[15px] font-semibold"
+            />
+          </span>
         </div>
-        <div className="min-w-0 border-l border-[#2E2A26] pl-2.5">
-          <span className="text-[11px] text-[#A8A095] block">Inventario</span>
-          <span className="font-mono tabular-nums text-xs font-medium text-[#F3EFEA]">
-            {mountedCount}/4 ACE · {shelfCount} Scaf.
+        <div
+          className="min-w-0 border-l pl-3"
+          style={{ borderColor: "var(--hairline)" }}
+        >
+          <span className="text-[11px] block" style={{ color: "var(--ink-2)" }}>
+            Inventario
+          </span>
+          <span className="tabular-nums text-[13px] font-semibold">
+            {mountedCount}/4 ACE · {shelfCount} Scaffale
           </span>
         </div>
       </div>
 
-      {/* Row 3: Live Print Oscilloscope */}
+      {/* Live Print Progress */}
       {(isActive || hasMap) && (
-        <div className="space-y-2 rounded-xl bg-[#1E1B18] border border-[#2E2A26] p-3">
+        <div className="space-y-2 rounded-xl apple-well p-3">
           <div className="flex items-center justify-between gap-2 text-xs">
-            <span className="font-mono text-[#F3EFEA] truncate">
+            <span className="font-mono font-medium truncate">
               {telemetry.filename ?? activeGcodeMap?.filename ?? "job.gcode"}
             </span>
-            <span className="font-mono tabular-nums text-[#A8A095] shrink-0">
+            <span className="tabular-nums font-medium shrink-0" style={{ color: "var(--ink-2)" }}>
               {isActive
-                ? `L${telemetry.current_layer}/${telemetry.total_layers} · ${telemetry.progress_pct.toFixed(0)}%`
+                ? `Layer ${telemetry.current_layer}/${telemetry.total_layers} · ${telemetry.progress_pct.toFixed(0)}%`
                 : `Stima ${totalExpected.toFixed(1)}g (${activeGcodeMap?.total_layers ?? 0} layer)`}
             </span>
           </div>
 
           {isActive && (
             <div className="space-y-1.5">
-              <div className="h-2 w-full rounded-full bg-[#0C0B0A] overflow-hidden border border-[#2E2A26]">
+              <div
+                className="h-2 w-full rounded-full overflow-hidden"
+                style={{ backgroundColor: "var(--hairline)" }}
+              >
                 <div
                   ref={barRef}
-                  className={`h-full w-full ${
-                    telemetry.state === "paused" ? "bg-[#E0A44B]" : "bg-[#FF5C1B]"
-                  }`}
+                  className="h-full w-full rounded-full"
                   style={{
+                    backgroundColor:
+                      telemetry.state === "paused" ? "var(--warn)" : "var(--accent)",
                     transformOrigin: "left center",
                     transform: `scaleX(${Math.min(1, Math.max(0, telemetry.progress_pct / 100))})`,
                   }}
                 />
               </div>
-              <div className="flex items-center justify-between text-xs text-[#A8A095]">
+              <div
+                className="flex items-center justify-between text-xs"
+                style={{ color: "var(--ink-2)" }}
+              >
                 <span className="flex items-center gap-1.5 tabular-nums">
-                  <Layers className="w-3.5 h-3.5 text-[#FF5C1B]" />
+                  <Layers className="w-3.5 h-3.5" style={{ color: "var(--accent)" }} />
                   Estrusi:{" "}
                   <AnimatedGrams
                     value={telemetry.estimated_grams}
                     decimals={1}
-                    className="text-[#F3EFEA] font-semibold"
+                    className="font-semibold"
                   />
                 </span>
                 {telemetry.nozzle_temp_c !== null && (
-                  <span className="font-mono tabular-nums text-[11px]">
-                    {telemetry.nozzle_temp_c.toFixed(0)}°C /{" "}
+                  <span className="tabular-nums text-[11px]">
+                    Ugello {telemetry.nozzle_temp_c.toFixed(0)}°C · Piatto{" "}
                     {(telemetry.bed_temp_c ?? 0).toFixed(0)}°C
                   </span>
                 )}
@@ -312,10 +341,14 @@ export function LivePrintBanner({
               {slotEntries.map((s) => (
                 <span
                   key={s.slot1Based}
-                  className="px-2 py-0.5 rounded-md bg-[#0C0B0A] border border-[#2E2A26] font-mono text-[11px] tabular-nums text-[#E6DFD6]"
+                  className="px-2 py-0.5 rounded-lg text-[11px] tabular-nums font-medium border"
+                  style={{
+                    backgroundColor: "var(--surface-card)",
+                    borderColor: "var(--hairline)",
+                  }}
                 >
                   ACE #{s.slot1Based}:{" "}
-                  {isActive ? `${s.current.toFixed(1)}/` : ""}
+                  {isActive ? `${s.current.toFixed(1)} / ` : ""}
                   {s.total.toFixed(1)}g
                 </span>
               ))}
@@ -324,13 +357,16 @@ export function LivePrintBanner({
         </div>
       )}
 
-      {/* Row 4: Mechanical 3-position Print Ownership Switch */}
-      <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#2E2A26]">
+      {/* Apple Segmented Ownership Switch */}
+      <div
+        className="flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t"
+        style={{ borderColor: "var(--hairline)" }}
+      >
         <div className="flex items-center gap-2 text-xs">
-          <Users className="w-3.5 h-3.5 text-[#A8A095]" />
-          <span className="text-[#A8A095]">Chi stampa:</span>
+          <Users className="w-3.5 h-3.5" style={{ color: "var(--ink-2)" }} />
+          <span style={{ color: "var(--ink-2)" }}>Chi stampa:</span>
           {activeClaim && (
-            <span className="font-medium text-[#F3EFEA]">
+            <span className="font-semibold">
               {activeClaim.split_mode === "shared_50_50"
                 ? "Divisa 50/50"
                 : members.find((m) => m.user_id === activeClaim.claimed_by_user_id)
@@ -342,39 +378,46 @@ export function LivePrintBanner({
         <div
           role="group"
           aria-label="Assegnazione stampa"
-          className="inline-flex rounded-lg bg-[#0C0B0A] p-0.5 border border-[#2E2A26]"
+          className="inline-flex rounded-xl apple-well p-0.5"
         >
           {(
             [
               { id: "self_user", label: "Io" },
               { id: "partner_user", label: partnerName || "Amico" },
-              { id: "split5050", label: "Divisa 50/50" },
+              { id: "split5050", label: "50 / 50" },
             ] as const
-          ).map((opt) => (
-            <button
-              key={opt.id}
-              type="button"
-              aria-pressed={assignment === opt.id}
-              onClick={() => onChangeAssignment(opt.id)}
-              className={`tactile-btn px-2.5 py-1 text-xs font-medium rounded-md cursor-pointer ${
-                assignment === opt.id
-                  ? "bg-[#FF5C1B] text-[#11100F] font-semibold"
-                  : "text-[#A8A095] hover:text-[#F3EFEA]"
-              }`}
-            >
-              {opt.label}
-            </button>
-          ))}
+          ).map((opt) => {
+            const active = assignment === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                aria-pressed={active}
+                onClick={() => onChangeAssignment(opt.id)}
+                className="tactile-btn px-3 py-1 text-xs font-medium rounded-[10px] cursor-pointer"
+                style={{
+                  backgroundColor: active ? "var(--surface-card)" : "transparent",
+                  color: active ? "var(--ink-1)" : "var(--ink-2)",
+                  boxShadow: active ? "0 1px 2px rgba(0,0,0,0.08)" : "none",
+                }}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
         </div>
       </div>
 
-      {/* Inline Demo quick controls when Mock active and printing */}
+      {/* Demo Controls */}
       {telemetry.is_mock && isActive && (
-        <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-[#2E2A26]">
+        <div
+          className="flex flex-wrap items-center gap-1.5 pt-2 border-t"
+          style={{ borderColor: "var(--hairline)" }}
+        >
           <button
             type="button"
             onClick={() => api.mockStepLayers(10)}
-            className="tactile-btn px-2.5 py-1 text-xs font-mono rounded-md bg-[#1E1B18] hover:bg-[#2A2521] border border-[#2E2A26] text-[#F3EFEA] cursor-pointer"
+            className="tactile-btn px-2.5 py-1 text-xs font-medium rounded-lg apple-well cursor-pointer"
           >
             +10 Layer
           </button>
@@ -382,7 +425,8 @@ export function LivePrintBanner({
             <button
               type="button"
               onClick={() => api.mockPause()}
-              className="tactile-btn inline-flex items-center gap-1 px-2.5 py-1 text-xs rounded-md bg-[#1E1B18] hover:bg-[#2A2521] border border-[#2E2A26] text-[#E0A44B] cursor-pointer"
+              className="tactile-btn inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-lg cursor-pointer"
+              style={{ backgroundColor: "var(--warn-soft)", color: "var(--warn)" }}
             >
               <Pause className="w-3 h-3" /> Pausa
             </button>
@@ -390,7 +434,8 @@ export function LivePrintBanner({
             <button
               type="button"
               onClick={() => api.mockResume()}
-              className="tactile-btn inline-flex items-center gap-1 px-2.5 py-1 text-xs rounded-md bg-[#1E1B18] hover:bg-[#2A2521] border border-[#2E2A26] text-[#34D399] cursor-pointer"
+              className="tactile-btn inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-lg cursor-pointer"
+              style={{ backgroundColor: "var(--ok-soft)", color: "var(--ok)" }}
             >
               <Play className="w-3 h-3" /> Riprendi
             </button>
@@ -398,14 +443,16 @@ export function LivePrintBanner({
           <button
             type="button"
             onClick={() => api.mockCancelNow()}
-            className="tactile-btn inline-flex items-center gap-1 px-2.5 py-1 text-xs rounded-md bg-[#F04438]/15 hover:bg-[#F04438]/25 border border-[#F04438]/40 text-[#FCA5A5] cursor-pointer"
+            className="tactile-btn inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-lg cursor-pointer"
+            style={{ backgroundColor: "var(--danger-soft)", color: "var(--danger)" }}
           >
             <Square className="w-3 h-3" /> Annulla ora
           </button>
           <button
             type="button"
             onClick={() => api.mockComplete()}
-            className="tactile-btn ml-auto px-2.5 py-1 text-xs rounded-md bg-[#34D399]/15 hover:bg-[#34D399]/25 border border-[#34D399]/40 text-[#6EE7B7] cursor-pointer"
+            className="tactile-btn ml-auto px-2.5 py-1 text-xs font-medium rounded-lg cursor-pointer"
+            style={{ backgroundColor: "var(--ok-soft)", color: "var(--ok)" }}
           >
             Completa
           </button>
@@ -418,9 +465,14 @@ export function LivePrintBanner({
           {warnings.map((w) => (
             <div
               key={`${w.spool_id}-${w.ace_slot}`}
-              className="flex items-start gap-2 rounded-lg border border-[#F04438]/50 bg-[#F04438]/10 p-2.5 text-xs text-[#FECACA]"
+              className="flex items-start gap-2 rounded-xl border p-2.5 text-xs"
+              style={{
+                backgroundColor: "var(--danger-soft)",
+                borderColor: "var(--danger)",
+                color: "var(--danger)",
+              }}
             >
-              <AlertTriangle className="w-4 h-4 text-[#F04438] shrink-0 mt-0.5" />
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
               <span>{w.message}</span>
             </div>
           ))}
@@ -428,14 +480,21 @@ export function LivePrintBanner({
       )}
 
       {syncErr && (
-        <p className="text-[11px] text-[#FCA5A5] rounded-lg bg-[#F04438]/10 border border-[#F04438]/35 px-2.5 py-1.5">
+        <p
+          className="text-xs rounded-xl px-3 py-2 border"
+          style={{
+            backgroundColor: "var(--danger-soft)",
+            borderColor: "var(--danger)",
+            color: "var(--danger)",
+          }}
+        >
           {syncErr}
         </p>
       )}
 
-      {telemetry.last_error && !telemetry.is_mock && (
-        <p className="text-[11px] text-[#A8A095] truncate" title={telemetry.last_error}>
-          {telemetry.last_error}
+      {telemetry.last_error && !telemetry.is_mock && !snapshot.anycubic_token_expired && (
+        <p className="text-[11px]" style={{ color: "var(--ink-2)" }}>
+          Stato Cloud: {formatUserError(telemetry.last_error)}
         </p>
       )}
     </section>

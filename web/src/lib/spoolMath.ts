@@ -125,10 +125,12 @@ export interface FriendSpoolDebtItem {
   debtor_user_id: string;
   creditor_user_id: string;
   amount_grams: number;
+  amount_eur?: number | null;
 }
 
 export interface FriendBalanceResult {
   net_grams_owed_to_me: number;
+  net_eur_owed_to_me: number;
   per_spool_debts: FriendSpoolDebtItem[];
 }
 
@@ -137,16 +139,19 @@ export function computeFriendBalanceFromQuotas(
     id: string;
     name: string;
     archived: boolean;
+    initial_total_grams?: number;
+    cost_eur?: number | null;
     quotas: Array<{ user_id: string; remaining_grams: number }>;
   }>,
   myUserId: string,
   partnerUserId: string | null,
 ): FriendBalanceResult {
   if (!partnerUserId) {
-    return { net_grams_owed_to_me: 0, per_spool_debts: [] };
+    return { net_grams_owed_to_me: 0, net_eur_owed_to_me: 0, per_spool_debts: [] };
   }
 
   let net = 0;
+  let netEur = 0;
   const debts: FriendSpoolDebtItem[] = [];
 
   for (const s of spools) {
@@ -155,30 +160,45 @@ export function computeFriendBalanceFromQuotas(
     const partnerRem = Number(
       s.quotas.find((q) => q.user_id === partnerUserId)?.remaining_grams ?? 0,
     );
+    const nom = s.initial_total_grams && s.initial_total_grams > 0 ? s.initial_total_grams : 1000;
+    const eurPerGram =
+      s.cost_eur != null && Number.isFinite(s.cost_eur) && s.cost_eur > 0
+        ? s.cost_eur / nom
+        : null;
 
     if (myRem < -0.01) {
       const amt = round2(-myRem);
+      const amtEur = eurPerGram != null ? round2(amt * eurPerGram) : null;
       net = round2(net - amt);
+      if (amtEur != null) netEur = round2(netEur - amtEur);
       debts.push({
         spool_id: s.id,
         spool_name: s.name,
         debtor_user_id: myUserId,
         creditor_user_id: partnerUserId,
         amount_grams: amt,
+        amount_eur: amtEur,
       });
     }
     if (partnerRem < -0.01) {
       const amt = round2(-partnerRem);
+      const amtEur = eurPerGram != null ? round2(amt * eurPerGram) : null;
       net = round2(net + amt);
+      if (amtEur != null) netEur = round2(netEur + amtEur);
       debts.push({
         spool_id: s.id,
         spool_name: s.name,
         debtor_user_id: partnerUserId,
         creditor_user_id: myUserId,
         amount_grams: amt,
+        amount_eur: amtEur,
       });
     }
   }
 
-  return { net_grams_owed_to_me: net, per_spool_debts: debts };
+  return {
+    net_grams_owed_to_me: net,
+    net_eur_owed_to_me: netEur,
+    per_spool_debts: debts,
+  };
 }

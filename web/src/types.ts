@@ -54,6 +54,7 @@ export interface SpoolRow {
   low_threshold_grams: number;
   archived: boolean;
   needs_setup?: boolean;
+  cost_eur?: number | null;
   partner_reserved_remaining?: number | null;
   updated_at: string;
   spool_quotas: SpoolQuotaRow[];
@@ -85,7 +86,13 @@ export interface EncryptedPrintLogRow {
   encrypted_payload: string;
   nonce: string;
   cloud_project_id: string | null;
+  reverted_log_id?: string | null;
   created_at: string;
+}
+
+export interface UndoDeductionEntry {
+  user_id: string;
+  grams: number;
 }
 
 export interface PrintLogPayload {
@@ -99,4 +106,5 @@ export interface PrintLogPayload {
   assignment: PrintAssignment | string;
   stop_reason: string;
   notes: string;
+  undo_deductions?: UndoDeductionEntry[] | null;
 }

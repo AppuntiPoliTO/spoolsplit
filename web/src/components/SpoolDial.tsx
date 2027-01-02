@@ -48,10 +48,10 @@ export function SpoolDial({
       : 17.5 + (38.5 - 17.5) * Math.sqrt(Math.max(0.04, clampedTotal / 100));
 
   const myArcColor = isCritical
-    ? "#F04438"
+    ? "var(--danger)"
     : isWarning
-      ? "#E0A44B"
-      : "#FF5C1B";
+      ? "var(--warn)"
+      : "var(--accent)";
 
   useEffect(() => {
     animateStrokeOffset(leftArcRef.current, myPct);
@@ -85,7 +85,7 @@ export function SpoolDial({
             y1={t.y1}
             x2={t.x2}
             y2={t.y2}
-            stroke={t.isCardinal ? "#787168" : "#38332E"}
+            stroke={t.isCardinal ? "var(--ink-3)" : "var(--hairline-strong)"}
             strokeWidth={t.isCardinal ? "1.3" : "0.9"}
             strokeLinecap="round"
           />
@@ -95,14 +95,14 @@ export function SpoolDial({
         <path
           d="M 60 107 A 47 47 0 0 1 60 13"
           fill="none"
-          stroke="#26221E"
+          stroke="var(--surface-well)"
           strokeWidth="3.5"
           strokeLinecap="round"
         />
         <path
           d="M 60 107 A 47 47 0 0 0 60 13"
           fill="none"
-          stroke="#26221E"
+          stroke="var(--surface-well)"
           strokeWidth="3.5"
           strokeLinecap="round"
         />
@@ -123,7 +123,7 @@ export function SpoolDial({
           ref={rightArcRef}
           d="M 60 107 A 47 47 0 0 0 60 13"
           fill="none"
-          stroke="#5BC0EB"
+          stroke="var(--partner)"
           strokeWidth="3.5"
           strokeLinecap="round"
           pathLength={100}
@@ -132,16 +132,16 @@ export function SpoolDial({
         />
 
         {/* 50/50 divider notches */}
-        <rect x="58.75" y="10" width="2.5" height="6" rx="1" fill="#11100F" />
-        <rect x="58.75" y="104" width="2.5" height="6" rx="1" fill="#11100F" />
+        <rect x="58.75" y="10" width="2.5" height="6" rx="1" fill="var(--surface-card)" />
+        <rect x="58.75" y="104" width="2.5" height="6" rx="1" fill="var(--surface-card)" />
 
         {/* Outer spool flange recess */}
         <circle
           cx="60"
           cy="60"
           r="39.5"
-          fill="#0C0B0A"
-          stroke="#37322D"
+          fill="var(--surface-well)"
+          stroke="var(--hairline-strong)"
           strokeWidth="1.25"
         />
 
@@ -156,21 +156,21 @@ export function SpoolDial({
               cy="60"
               r={r}
               fill="none"
-              stroke="#0C0B0A"
-              strokeOpacity="0.22"
+              stroke="var(--ink-1)"
+              strokeOpacity="0.16"
               strokeWidth="0.9"
             />
           ) : null,
         )}
 
-        {/* Machined dark-graphite hub */}
+        {/* Machined hub */}
         <g className={isPrintingSlot ? "spool-spin" : undefined}>
           <circle
             cx="60"
             cy="60"
             r="17.5"
-            fill="#181614"
-            stroke="#37322D"
+            fill="var(--surface-card)"
+            stroke="var(--hairline-strong)"
             strokeWidth="1.25"
           />
           {[0, 120, 240].map((deg) => {
@@ -181,8 +181,8 @@ export function SpoolDial({
                 cx={60 + 11.2 * Math.cos(rad)}
                 cy={60 + 11.2 * Math.sin(rad)}
                 r="2.7"
-                fill="#0C0B0A"
-                stroke="#2E2A26"
+                fill="var(--surface-well)"
+                stroke="var(--hairline-strong)"
                 strokeWidth="0.8"
               />
             );
@@ -191,8 +191,8 @@ export function SpoolDial({
             cx="60"
             cy="60"
             r="5.5"
-            fill="#0C0B0A"
-            stroke="#433D37"
+            fill="var(--surface-well)"
+            stroke="var(--hairline-strong)"
             strokeWidth="1"
           />
         </g>

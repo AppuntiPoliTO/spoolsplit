@@ -1,52 +1,399 @@
-import { useMemo, useState } from "react";
-import { LockKeyhole, ShieldCheck } from "lucide-react";
-import type { BootstrapSnapshot } from "../types";
+import { useEffect, useMemo, useState } from "react";
+import {
+  Cloud,
+  Download,
+  History,
+  LockKeyhole,
+  RefreshCw,
+  Search,
+  ShieldCheck,
+  Undo2,
+  X,
+} from "lucide-react";
+import type { BootstrapSnapshot, DecryptedLogEntry, PrintAssignment } from "../types";
+import { api } from "../lib/tauri";
+import { formatUserError } from "../lib/errors";
 
 interface LogsViewProps {
   snapshot: BootstrapSnapshot;
+  onUpdated: (snap: BootstrapSnapshot) => void;
+  onRequestUnlock: () => void;
 }
 
-export function LogsView({ snapshot }: LogsViewProps) {
+export function LogsView({ snapshot, onUpdated, onRequestUnlock }: LogsViewProps) {
+  const [searchQuery, setSearchQuery] = useState("");
   const [spoolFilter, setSpoolFilter] = useState<string>("all");
   const [userFilter, setUserFilter] = useState<string>("all");
   const [statusFilter, setStatusFilter] = useState<string>("all");
 
+  const [extraLogs, setExtraLogs] = useState<DecryptedLogEntry[]>([]);
+  const [hasMorePages, setHasMorePages] = useState<boolean>(snapshot.logs.length >= 200);
+  const [loadingMore, setLoadingMore] = useState(false);
+
+  const [cloudBusyId, setCloudBusyId] = useState<string | null>(null);
+  const [refreshingCloud, setRefreshingCloud] = useState(false);
+  const [spoolOverrides, setSpoolOverrides] = useState<Record<string, string>>({});
+  const [undoingId, setUndoingId] = useState<string | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    setExtraLogs([]);
+    setHasMorePages(snapshot.logs.length >= 200);
+  }, [snapshot.active_group?.id, snapshot.logs.length]);
+
+  const allLogs = useMemo(() => {
+    if (extraLogs.length === 0) return snapshot.logs;
+    const seen = new Set(snapshot.logs.map((l) => l.id));
+    return [...snapshot.logs, ...extraLogs.filter((l) => !seen.has(l.id))];
+  }, [snapshot.logs, extraLogs]);
+
+  const revertedTargetIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const l of allLogs) {
+      if (l.reverted_log_id) set.add(l.reverted_log_id);
+    }
+    return set;
+  }, [allLogs]);
+
   const filtered = useMemo(() => {
-    return snapshot.logs.filter((l) => {
+    const q = searchQuery.trim().toLowerCase();
+    return allLogs.filter((l) => {
       if (spoolFilter !== "all" && l.spool_id !== spoolFilter) return false;
       if (userFilter !== "all" && l.user_id !== userFilter) return false;
       if (statusFilter !== "all" && l.status !== statusFilter) return false;
+      if (q) {
+        const hay = `${l.payload?.filename ?? ""} ${l.payload?.notes ?? ""} ${l.payload?.stop_reason ?? ""} ${l.spool_name} ${l.user_display_name}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
       return true;
     });
-  }, [snapshot.logs, spoolFilter, userFilter, statusFilter]);
+  }, [allLogs, spoolFilter, userFilter, statusFilter, searchQuery]);
 
-  const statusBadge = (status: string) => {
+  const partnerName =
+    snapshot.group_members.find((m) => m.user_id !== snapshot.session_user_id)?.display_name ??
+    "Amico";
+  const activeSpools = snapshot.spools.filter((s) => !s.archived);
+  const pendingCloud = snapshot.pending_cloud_projects ?? [];
+
+  const handleRefreshCloud = async () => {
+    setErr(null);
+    setRefreshingCloud(true);
+    try {
+      onUpdated(await api.fetchCloudHistory());
+    } catch (e) {
+      setErr(formatUserError(e));
+    } finally {
+      setRefreshingCloud(false);
+    }
+  };
+
+  const handleImportCloud = async (projectId: string, assignment: PrintAssignment) => {
+    setErr(null);
+    setCloudBusyId(projectId);
+    try {
+      const override = spoolOverrides[projectId] || null;
+      onUpdated(
+        await api.importCloudProject({
+          projectId,
+          assignment,
+          spoolId: override,
+        }),
+      );
+    } catch (e) {
+      setErr(formatUserError(e));
+    } finally {
+      setCloudBusyId(null);
+    }
+  };
+
+  const handleDismissCloud = async (projectId: string) => {
+    setErr(null);
+    setCloudBusyId(projectId);
+    try {
+      onUpdated(await api.dismissCloudProject(projectId));
+    } catch (e) {
+      setErr(formatUserError(e));
+    } finally {
+      setCloudBusyId(null);
+    }
+  };
+
+  const handleUndoLog = async (logId: string) => {
+    setErr(null);
+    setUndoingId(logId);
+    try {
+      onUpdated(await api.undoPrintLog(logId));
+    } catch (e) {
+      setErr(formatUserError(e));
+    } finally {
+      setUndoingId(null);
+    }
+  };
+
+  const handleLoadMore = async () => {
+    setErr(null);
+    setLoadingMore(true);
+    try {
+      const page = await api.fetchLogsPage(allLogs.length, 200);
+      if (page.length < 200) setHasMorePages(false);
+      if (page.length > 0) {
+        setExtraLogs((prev) => [...prev, ...page]);
+      }
+    } catch (e) {
+      setErr(formatUserError(e));
+    } finally {
+      setLoadingMore(false);
+    }
+  };
+
+  const handleExportCsv = () => {
+    const header = [
+      "Data",
+      "File / Operazione",
+      "Bobina",
+      "Utente",
+      "Esito",
+      "Grammi",
+      "Risparmiati (g)",
+      "Note",
+    ];
+    const escapeCsv = (val: string) => `"${val.replace(/"/g, '""')}"`;
+    const rows = filtered.map((l) => [
+      new Date(l.created_at).toISOString(),
+      l.payload?.filename ?? "Record cifrato",
+      l.spool_name,
+      l.user_display_name,
+      l.status,
+      l.grams_deducted.toFixed(2),
+      (l.payload?.saved_grams ?? 0).toFixed(2),
+      l.payload?.notes ?? "",
+    ]);
+    const csv = [header, ...rows].map((r) => r.map(escapeCsv).join(",")).join("\n");
+    const blob = new Blob(["\uFEFF" + csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `spoolsplit-log-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const statusBadge = (status: string, isUndoRow: boolean) => {
+    if (isUndoRow) {
+      return { label: "Annullamento", bg: "var(--warn-soft)", fg: "var(--warn)" };
+    }
     switch (status) {
       case "completed":
-        return { label: "Completata", cls: "bg-[#34D399]/15 text-[#6EE7B7] border-[#34D399]/40" };
+        return { label: "Completata", bg: "var(--ok-soft)", fg: "var(--ok)" };
       case "cancelled":
-        return { label: "Annullata", cls: "bg-[#F04438]/15 text-[#FCA5A5] border-[#F04438]/40" };
+        return { label: "Annullata", bg: "var(--danger-soft)", fg: "var(--danger)" };
       default:
-        return { label: "Rettifica", cls: "bg-[#5BC0EB]/15 text-[#7AD0F2] border-[#5BC0EB]/40" };
+        return { label: "Rettifica", bg: "var(--partner-soft)", fg: "var(--partner)" };
     }
   };
 
   return (
-    <div className="space-y-3">
-      <div className="flex items-center justify-between">
-        <h2 className="text-sm font-semibold text-[#F3EFEA] flex items-center gap-2">
-          <ShieldCheck className="w-4 h-4 text-[#34D399]" />
+    <div className="space-y-4">
+      {err && (
+        <div
+          role="alert"
+          className="rounded-xl border p-3 text-xs"
+          style={{
+            backgroundColor: "var(--danger-soft)",
+            borderColor: "var(--danger)",
+            color: "var(--danger)",
+          }}
+        >
+          {err}
+        </div>
+      )}
+
+      {/* Shared Cloud Review Inbox ("Stampe da attribuire") */}
+      <section className="rounded-2xl apple-surface p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Cloud className="w-4 h-4" style={{ color: "var(--accent)" }} />
+            <h2 className="text-[15px] font-semibold tracking-tight">
+              Stampe Cloud da attribuire ({pendingCloud.length})
+            </h2>
+          </div>
+          <button
+            type="button"
+            disabled={refreshingCloud}
+            onClick={handleRefreshCloud}
+            className="tactile-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl apple-well text-xs font-medium disabled:opacity-50 cursor-pointer"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${refreshingCloud ? "animate-spin" : ""}`} />
+            Aggiorna Cloud
+          </button>
+        </div>
+
+        {pendingCloud.length === 0 ? (
+          <p className="text-xs" style={{ color: "var(--ink-2)" }}>
+            Nessuna stampa Cloud pendente dal cutoff configurato. Tutte le stampe recenti sono già state registrate o escluse dal gruppo.
+          </p>
+        ) : (
+          <div className="space-y-2.5">
+            {pendingCloud.map((proj) => {
+              const busy = cloudBusyId === proj.project_id;
+              const isCancelled = proj.state === "cancelled";
+              return (
+                <div
+                  key={proj.project_id}
+                  className="rounded-xl apple-well p-3 space-y-2.5 text-xs"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="font-mono font-medium truncate">{proj.filename}</div>
+                      <div
+                        className="flex flex-wrap items-center gap-2 mt-1 text-[11px]"
+                        style={{ color: "var(--ink-2)" }}
+                      >
+                        <span
+                          className="px-2 py-0.5 rounded-full font-medium"
+                          style={{
+                            backgroundColor: isCancelled
+                              ? "var(--danger-soft)"
+                              : "var(--ok-soft)",
+                            color: isCancelled ? "var(--danger)" : "var(--ok)",
+                          }}
+                        >
+                          {isCancelled ? "Annullata" : "Completata"} ({proj.progress_pct.toFixed(0)}%)
+                        </span>
+                        <span className="tabular-nums font-semibold" style={{ color: "var(--ink-1)" }}>
+                          {proj.used_grams.toFixed(1)}g
+                        </span>
+                        {proj.created_at_ts > 0 && (
+                          <span>
+                            {new Date(proj.created_at_ts * 1000).toLocaleString("it-IT")}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    <select
+                      aria-label={`Bobina per ${proj.filename}`}
+                      value={spoolOverrides[proj.project_id] ?? ""}
+                      onChange={(e) =>
+                        setSpoolOverrides((prev) => ({
+                          ...prev,
+                          [proj.project_id]: e.target.value,
+                        }))
+                      }
+                      className="rounded-lg apple-surface px-2.5 py-1 text-[11px]"
+                    >
+                      <option value="">Auto ACE ({proj.materials.length > 1 ? "multicolore" : "slot"})</option>
+                      {activeSpools.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.ace_slot ? `ACE #${s.ace_slot} · ` : ""}{s.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {proj.materials.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {proj.materials.map((m, idx) => (
+                        <span
+                          key={`${proj.project_id}-m-${idx}`}
+                          className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] apple-surface"
+                        >
+                          {m.color_hex && (
+                            <span
+                              className="w-2.5 h-2.5 rounded-full border"
+                              style={{
+                                backgroundColor: m.color_hex,
+                                borderColor: "var(--hairline-strong)",
+                              }}
+                            />
+                          )}
+                          Slot {m.slot}: {m.material_type} · {m.counted_grams.toFixed(1)}g
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => handleImportCloud(proj.project_id, "self_user")}
+                      className="tactile-btn px-2.5 py-1 rounded-lg font-semibold cursor-pointer disabled:opacity-50"
+                      style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
+                    >
+                      Mia
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => handleImportCloud(proj.project_id, "partner_user")}
+                      className="tactile-btn px-2.5 py-1 rounded-lg apple-surface font-medium cursor-pointer disabled:opacity-50"
+                    >
+                      Di {partnerName}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => handleImportCloud(proj.project_id, "split5050")}
+                      className="tactile-btn px-2.5 py-1 rounded-lg apple-surface font-medium cursor-pointer disabled:opacity-50"
+                    >
+                      50 / 50
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => handleDismissCloud(proj.project_id)}
+                      className="tactile-btn ml-auto inline-flex items-center gap-1 px-2.5 py-1 rounded-lg font-medium cursor-pointer disabled:opacity-50"
+                      style={{ color: "var(--ink-2)" }}
+                    >
+                      <X className="w-3 h-3" /> Escludi
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* Decrypted Logs Header & Export */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="text-[17px] font-semibold tracking-tight flex items-center gap-2">
+          <ShieldCheck className="w-4 h-4" style={{ color: "var(--ok)" }} />
           Storico log decifrati ({filtered.length})
         </h2>
+        <button
+          type="button"
+          disabled={filtered.length === 0}
+          onClick={handleExportCsv}
+          className="tactile-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl apple-well text-xs font-medium disabled:opacity-40 cursor-pointer"
+        >
+          <Download className="w-3.5 h-3.5" />
+          Esporta CSV
+        </button>
       </div>
 
-      {/* Filters */}
-      <div className="grid grid-cols-3 gap-2 text-xs">
+      {/* Search + Filters */}
+      <div className="grid grid-cols-1 sm:grid-cols-4 gap-2 text-xs">
+        <div className="relative">
+          <Search
+            className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+            style={{ color: "var(--ink-3)" }}
+          />
+          <input
+            type="search"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Cerca file o note..."
+            className="w-full rounded-xl apple-well pl-8 pr-2.5 py-2"
+          />
+        </div>
+
         <select
           aria-label="Filtra per bobina"
           value={spoolFilter}
           onChange={(e) => setSpoolFilter(e.target.value)}
-          className="rounded-xl bg-[#181614] border border-[#2E2A26] px-2.5 py-2 text-[#F3EFEA]"
+          className="rounded-xl apple-well px-2.5 py-2"
         >
           <option value="all">Tutte le bobine</option>
           {snapshot.spools.map((s) => (
@@ -60,7 +407,7 @@ export function LogsView({ snapshot }: LogsViewProps) {
           aria-label="Filtra per utente"
           value={userFilter}
           onChange={(e) => setUserFilter(e.target.value)}
-          className="rounded-xl bg-[#181614] border border-[#2E2A26] px-2.5 py-2 text-[#F3EFEA]"
+          className="rounded-xl apple-well px-2.5 py-2"
         >
           <option value="all">Tutti gli utenti</option>
           {snapshot.group_members.map((m) => (
@@ -74,7 +421,7 @@ export function LogsView({ snapshot }: LogsViewProps) {
           aria-label="Filtra per esito"
           value={statusFilter}
           onChange={(e) => setStatusFilter(e.target.value)}
-          className="rounded-xl bg-[#181614] border border-[#2E2A26] px-2.5 py-2 text-[#F3EFEA]"
+          className="rounded-xl apple-well px-2.5 py-2"
         >
           <option value="all">Tutti gli esiti</option>
           <option value="completed">Completata</option>
@@ -83,49 +430,95 @@ export function LogsView({ snapshot }: LogsViewProps) {
         </select>
       </div>
 
+      {/* Log List */}
       {filtered.length === 0 ? (
-        <div className="rounded-2xl border border-dashed border-[#2E2A26] bg-[#181614] p-6 text-center text-xs text-[#A8A095]">
+        <div
+          className="rounded-2xl border border-dashed p-6 text-center text-xs"
+          style={{
+            backgroundColor: "var(--surface-card)",
+            borderColor: "var(--hairline-strong)",
+            color: "var(--ink-2)",
+          }}
+        >
+          <History className="w-5 h-5 mx-auto mb-1.5 opacity-60" />
           Nessun log corrispondente ai filtri selezionati.
         </div>
       ) : (
         <div className="space-y-2">
           {filtered.map((entry) => {
-            const badge = statusBadge(entry.status);
+            const isUndoRow = Boolean(entry.reverted_log_id);
+            const wasReverted = revertedTargetIds.has(entry.id);
+            const badge = statusBadge(entry.status, isUndoRow);
             const saved = entry.payload?.saved_grams ?? 0;
+            const canUndo =
+              !isUndoRow &&
+              !wasReverted &&
+              !entry.decrypt_error &&
+              entry.payload !== null &&
+              Math.abs(entry.grams_deducted) > 0.001;
+
             return (
               <div
                 key={entry.id}
-                className="rounded-2xl border border-[#2E2A26] bg-[#181614] p-3.5 space-y-1.5"
+                className="rounded-2xl apple-surface p-3.5 space-y-1.5"
+                style={{ opacity: wasReverted ? 0.68 : 1 }}
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="font-mono text-xs text-[#F3EFEA] truncate">
+                  <span className="font-mono text-xs font-medium truncate">
                     {entry.payload?.filename ?? "Record cifrato"}
                   </span>
-                  <span className={`px-2 py-0.5 text-[11px] rounded-full border ${badge.cls}`}>
-                    {badge.label}
-                  </span>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {wasReverted && (
+                      <span
+                        className="px-2 py-0.5 text-[11px] rounded-full font-medium"
+                        style={{ backgroundColor: "var(--surface-well)", color: "var(--ink-2)" }}
+                      >
+                        Annullato
+                      </span>
+                    )}
+                    <span
+                      className="px-2 py-0.5 text-[11px] rounded-full font-medium"
+                      style={{ backgroundColor: badge.bg, color: badge.fg }}
+                    >
+                      {badge.label}
+                    </span>
+                  </div>
                 </div>
 
                 {entry.decrypt_error ? (
-                  <p className="flex items-center gap-1.5 text-xs text-[#E0A44B]">
-                    <LockKeyhole className="w-3.5 h-3.5" />
-                    {entry.decrypt_error}
-                  </p>
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="flex items-center gap-1.5" style={{ color: "var(--warn)" }}>
+                      <LockKeyhole className="w-3.5 h-3.5 shrink-0" />
+                      {formatUserError(entry.decrypt_error)}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={onRequestUnlock}
+                      className="tactile-btn px-2.5 py-1 rounded-lg apple-well font-medium shrink-0 cursor-pointer"
+                    >
+                      Reinserisci passphrase
+                    </button>
+                  </div>
                 ) : (
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#A8A095]">
+                  <div
+                    className="flex flex-wrap items-center justify-between gap-2 text-xs"
+                    style={{ color: "var(--ink-2)" }}
+                  >
                     <span>
                       {entry.spool_name} ·{" "}
-                      <strong className="text-[#E6DFD6]">{entry.user_display_name}</strong>
+                      <strong style={{ color: "var(--ink-1)" }}>
+                        {entry.user_display_name}
+                      </strong>
                       {entry.payload?.stopped_at_layer != null &&
                         ` · Stop L${entry.payload.stopped_at_layer}/${entry.payload.total_layers}`}
                     </span>
-                    <span className="font-mono tabular-nums">
-                      Scalati{" "}
-                      <strong className="text-[#F3EFEA]">
-                        {entry.grams_deducted.toFixed(1)}g
+                    <span className="tabular-nums">
+                      {entry.grams_deducted < 0 ? "Ripristinati " : "Scalati "}
+                      <strong style={{ color: "var(--ink-1)" }}>
+                        {Math.abs(entry.grams_deducted).toFixed(1)}g
                       </strong>
                       {entry.status === "cancelled" && saved > 0.05 && (
-                        <span className="ml-1.5 text-[#34D399] font-medium">
+                        <span className="ml-1.5 font-medium" style={{ color: "var(--ok)" }}>
                           (risparmiati {saved.toFixed(1)}g)
                         </span>
                       )}
@@ -133,13 +526,45 @@ export function LogsView({ snapshot }: LogsViewProps) {
                   </div>
                 )}
 
-                <div className="flex items-center justify-between text-[11px] text-[#908980]">
+                <div
+                  className="flex flex-wrap items-center justify-between gap-2 text-[11px]"
+                  style={{ color: "var(--ink-3)" }}
+                >
                   <span>{new Date(entry.created_at).toLocaleString("it-IT")}</span>
-                  {entry.payload?.notes && <span>{entry.payload.notes}</span>}
+                  <div className="flex items-center gap-2">
+                    {entry.payload?.notes && (
+                      <span style={{ color: "var(--ink-2)" }}>{entry.payload.notes}</span>
+                    )}
+                    {canUndo && (
+                      <button
+                        type="button"
+                        disabled={undoingId === entry.id}
+                        onClick={() => handleUndoLog(entry.id)}
+                        className="tactile-btn inline-flex items-center gap-1 px-2 py-0.5 rounded-lg apple-well font-medium cursor-pointer disabled:opacity-50"
+                        style={{ color: "var(--ink-1)" }}
+                      >
+                        <Undo2 className="w-3 h-3" />
+                        {undoingId === entry.id ? "Annullamento..." : "Annulla"}
+                      </button>
+                    )}
+                  </div>
                 </div>
               </div>
             );
           })}
+        </div>
+      )}
+
+      {hasMorePages && (
+        <div className="flex justify-center pt-1">
+          <button
+            type="button"
+            disabled={loadingMore}
+            onClick={handleLoadMore}
+            className="tactile-btn px-4 py-2 rounded-xl apple-surface text-xs font-medium disabled:opacity-50 cursor-pointer"
+          >
+            {loadingMore ? "Caricamento..." : "Carica altri log"}
+          </button>
         </div>
       )}
     </div>

@@ -29,7 +29,7 @@ export function AnimatedGrams({
     const obj = { val: start };
     const anim = animate(obj, {
       val: safeTarget,
-      duration: 460,
+      duration: 420,
       ease: "outExpo",
       onUpdate: () => {
         currentRef.current = obj.val;
@@ -46,7 +46,7 @@ export function AnimatedGrams({
   }, [safeTarget]);
 
   return (
-    <span className={`font-mono tabular-nums ${className}`}>
+    <span className={`tabular-nums ${className}`}>
       {display.toFixed(decimals)}
       {suffix}
     </span>

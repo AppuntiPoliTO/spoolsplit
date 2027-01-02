@@ -74,34 +74,34 @@ export function LivePrintCard({
       case "printing":
         return {
           label: "In stampa",
-          dot: "bg-[#FF5C1B]",
-          cls: "bg-[#FF5C1B]/15 text-[#FF8A5C] border-[#FF5C1B]/45",
+          dot: "bg-[var(--accent)]",
+          cls: "bg-[var(--accent-soft)] text-[var(--accent)] border-transparent",
         };
       case "paused":
         return {
           label: "In pausa",
-          dot: "bg-[#E0A44B]",
-          cls: "bg-[#E0A44B]/15 text-[#F2C374] border-[#E0A44B]/45",
+          dot: "bg-[var(--warn)]",
+          cls: "bg-[var(--warn-soft)] text-[var(--warn)] border-transparent",
         };
       case "completed":
         return {
           label: "Completata",
-          dot: "bg-[#34D399]",
-          cls: "bg-[#34D399]/15 text-[#6EE7B7] border-[#34D399]/40",
+          dot: "bg-[var(--ok)]",
+          cls: "bg-[var(--ok-soft)] text-[var(--ok)] border-transparent",
         };
       case "cancelled":
         return {
           label: "Annullata",
-          dot: "bg-[#F04438]",
-          cls: "bg-[#F04438]/15 text-[#FCA5A5] border-[#F04438]/40",
+          dot: "bg-[var(--danger)]",
+          cls: "bg-[var(--danger-soft)] text-[var(--danger)] border-transparent",
         };
       default:
         return {
           label: printerOnline ? "Collegata" : "In attesa",
-          dot: printerOnline ? "bg-[#34D399]" : "bg-[#787168]",
+          dot: printerOnline ? "bg-[var(--ok)]" : "bg-[var(--ink-3)]",
           cls: printerOnline
-            ? "bg-[#34D399]/12 text-[#6EE7B7] border-[#34D399]/35"
-            : "bg-[#0C0B0A] text-[#A8A095] border-[#2E2A26]",
+            ? "bg-[var(--ok-soft)] text-[var(--ok)] border-transparent"
+            : "bg-[var(--surface-well)] text-[var(--ink-2)] border-[var(--hairline)]",
         };
     }
   })();
@@ -116,14 +116,14 @@ export function LivePrintCard({
   };
 
   return (
-    <section className="rounded-2xl border border-[#2E2A26] bg-[#181614] p-3.5 space-y-3">
-      {/* Row 1: Hardware Identity + LED Status */}
+    <section className="apple-surface rounded-2xl p-4 space-y-3">
+      {/* Hardware Identity + Status Pill */}
       <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2 min-w-0">
-          <div className="w-7 h-7 rounded-lg bg-[#0C0B0A] border border-[#2E2A26] flex items-center justify-center shrink-0">
-            <Printer className="w-3.5 h-3.5 text-[#FF5C1B]" />
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="w-8 h-8 rounded-xl bg-[var(--accent-soft)] flex items-center justify-center shrink-0">
+            <Printer className="w-4 h-4 text-[var(--accent)]" />
           </div>
-          <span className="text-sm font-semibold text-[#F3EFEA] truncate">
+          <span className="text-[14px] font-semibold text-[var(--ink-1)] tracking-tight truncate">
             {group.connected_printer_name || "Anycubic Kobra 3"}
           </span>
         </div>
@@ -135,69 +135,68 @@ export function LivePrintCard({
         </span>
       </div>
 
-      {/* Row 2: Unified Inventory & Totals Strip */}
-      <div className="grid grid-cols-3 gap-2 rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-3 py-2 text-xs">
+      {/* Unified Inventory & Totals Strip */}
+      <div className="apple-well grid grid-cols-3 gap-2 rounded-xl px-3 py-2.5 text-xs">
         <div className="min-w-0">
-          <span className="text-[11px] text-[#A8A095] block">Tuo residuo</span>
+          <span className="text-[11px] text-[var(--ink-2)] block">Tuo residuo</span>
           <AnimatedGrams
             value={myTotal}
             decimals={0}
-            className="text-sm font-semibold text-[#FF5C1B]"
+            className="text-[15px] font-semibold text-[var(--accent)]"
           />
         </div>
-        <div className="min-w-0 border-l border-[#2E2A26] pl-2.5">
-          <span className="text-[11px] text-[#A8A095] block truncate">
+        <div className="min-w-0 border-l border-[var(--hairline)] pl-3">
+          <span className="text-[11px] text-[var(--ink-2)] block truncate">
             Quota {partnerName}
           </span>
           <AnimatedGrams
             value={partnerTotal}
             decimals={0}
-            className="text-sm font-semibold text-[#5BC0EB]"
+            className="text-[15px] font-semibold text-[var(--partner)]"
           />
         </div>
-        <div className="min-w-0 border-l border-[#2E2A26] pl-2.5">
-          <span className="text-[11px] text-[#A8A095] block">ACE / Scaf.</span>
-          <span className="font-mono tabular-nums text-xs font-medium text-[#F3EFEA]">
+        <div className="min-w-0 border-l border-[var(--hairline)] pl-3">
+          <span className="text-[11px] text-[var(--ink-2)] block">ACE / Scaf.</span>
+          <span className="tabular-nums text-[14px] font-semibold text-[var(--ink-1)]">
             {mountedCount}/4 · {shelfCount}
           </span>
         </div>
       </div>
 
-      {/* Row 3: Live Job Oscilloscope when active or has filename */}
+      {/* Live Job Progress when active or has filename */}
       {claim && (isActive || claim.filename) && (
-        <div className="rounded-xl bg-[#1E1B18] border border-[#2E2A26] p-3 space-y-2">
+        <div className="apple-well rounded-xl p-3 space-y-2">
           <div className="flex items-center justify-between gap-2 text-xs">
-            <span className="font-mono text-[#F3EFEA] truncate">
+            <span className="font-medium text-[var(--ink-1)] truncate">
               {claim.filename ?? "stampa.gcode"}
             </span>
-            <span className="font-mono tabular-nums text-[#F3EFEA] font-medium shrink-0">
+            <span className="tabular-nums text-[var(--ink-1)] font-semibold shrink-0">
               {pct.toFixed(0)}%
             </span>
           </div>
 
-          <div className="h-2 w-full rounded-full bg-[#0C0B0A] overflow-hidden border border-[#2E2A26]">
+          <div className="h-2 w-full rounded-full bg-[var(--surface-card)] overflow-hidden border border-[var(--hairline)]">
             <div
               ref={barRef}
-              className={`h-full w-full ${
-                status === "paused" ? "bg-[#E0A44B]" : "bg-[#FF5C1B]"
-              }`}
+              className="h-full w-full"
               style={{
+                backgroundColor: status === "paused" ? "var(--warn)" : "var(--accent)",
                 transformOrigin: "left center",
                 transform: `scaleX(${pct / 100})`,
               }}
             />
           </div>
 
-          <div className="flex items-center justify-between text-xs text-[#A8A095]">
-            <span className="flex items-center gap-1.5 font-mono tabular-nums">
-              <Layers className="w-3.5 h-3.5 text-[#FF5C1B]" />
+          <div className="flex items-center justify-between text-xs text-[var(--ink-2)]">
+            <span className="flex items-center gap-1.5 tabular-nums">
+              <Layers className="w-3.5 h-3.5 text-[var(--accent)]" />
               L{claim.current_layer}/{claim.total_layers}
             </span>
-            <span className="font-mono tabular-nums">
+            <span className="tabular-nums">
               <AnimatedGrams
                 value={Number(claim.grams_used_so_far ?? 0)}
                 decimals={1}
-                className="text-[#F3EFEA] font-semibold"
+                className="text-[var(--ink-1)] font-semibold"
               />
               {Number(claim.estimated_total_grams ?? 0) > 0 && (
                 <span> / {Number(claim.estimated_total_grams).toFixed(1)}g</span>
@@ -207,20 +206,20 @@ export function LivePrintCard({
         </div>
       )}
 
-      {/* Row 4: Mechanical 3-position Print Ownership Switch */}
-      <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#2E2A26]">
+      {/* Segmented Print Ownership Switch */}
+      <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--hairline)]">
         <div className="text-xs">
-          <span className="inline-flex items-center gap-1 text-[#A8A095]">
+          <span className="inline-flex items-center gap-1 text-[var(--ink-2)]">
             <Users className="w-3.5 h-3.5" />
             Chi stampa:
           </span>{" "}
-          <strong className="text-[#F3EFEA]">{claimOwnerName}</strong>
+          <strong className="text-[var(--ink-1)]">{claimOwnerName}</strong>
         </div>
 
         <div
           role="group"
           aria-label="Assegnazione stampa"
-          className="inline-flex rounded-xl bg-[#0C0B0A] p-0.5 border border-[#2E2A26]"
+          className="inline-flex rounded-xl bg-[var(--surface-well)] p-0.5 border border-[var(--hairline)]"
         >
           {(
             [
@@ -237,8 +236,8 @@ export function LivePrintCard({
               onClick={() => handleSelect(opt.id)}
               className={`tactile-btn min-h-[44px] sm:min-h-0 px-3 sm:px-2.5 py-1.5 text-xs font-medium rounded-lg cursor-pointer disabled:opacity-50 ${
                 currentAssignment === opt.id
-                  ? "bg-[#FF5C1B] text-[#11100F] font-semibold"
-                  : "text-[#A8A095] hover:text-[#F3EFEA]"
+                  ? "bg-[var(--surface-card)] text-[var(--ink-1)] shadow-xs border border-[var(--hairline)] font-semibold"
+                  : "text-[var(--ink-2)] hover:text-[var(--ink-1)] border border-transparent"
               }`}
             >
               {opt.label}

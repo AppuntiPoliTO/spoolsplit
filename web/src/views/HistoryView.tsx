@@ -1,18 +1,22 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { KeyRound, Lock, ShieldCheck, Unlock } from "lucide-react";
+import { Download, KeyRound, Lock, RotateCcw, Search, ShieldCheck, Unlock } from "lucide-react";
 import type {
   EncryptedPrintLogRow,
   GroupMember,
   GroupRecord,
   PrintLogPayload,
   SpoolRow,
+  UndoDeductionEntry,
 } from "../types";
 import {
   createKeyCanary,
   decryptLogPayload,
   deriveGroupKey,
+  encryptLogPayload,
   verifyKeyCanary,
 } from "../lib/crypto";
+import { formatUserError } from "../lib/errors";
+import { round2 } from "../lib/spoolMath";
 import { supabase } from "../lib/supabase";
 
 interface HistoryViewProps {
@@ -20,12 +24,14 @@ interface HistoryViewProps {
   logs: EncryptedPrintLogRow[];
   spools: SpoolRow[];
   members: GroupMember[];
+  myUserId: string;
   groupKey: CryptoKey | null;
   onUnlockKey: (
     key: CryptoKey,
     rememberMode: "none" | "session" | "device",
   ) => Promise<void> | void;
   onLockKey: () => void;
+  onDone: () => Promise<void>;
 }
 
 interface DecryptedMapEntry {
@@ -33,14 +39,24 @@ interface DecryptedMapEntry {
   error?: string;
 }
 
+function csvCell(v: string | number | null | undefined): string {
+  const s = String(v ?? "");
+  if (s.includes(",") || s.includes('"') || s.includes("\n")) {
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+  return s;
+}
+
 export function HistoryView({
   group,
   logs,
   spools,
   members,
+  myUserId,
   groupKey,
   onUnlockKey,
   onLockKey,
+  onDone,
 }: HistoryViewProps) {
   const [passphrase, setPassphrase] = useState("");
   const [rememberMode, setRememberMode] = useState<"none" | "session" | "device">("device");
@@ -48,6 +64,9 @@ export function HistoryView({
   const [unlockErr, setUnlockErr] = useState<string | null>(null);
   const [decryptedMap, setDecryptedMap] = useState<Record<string, DecryptedMapEntry>>({});
   const [statusFilter, setStatusFilter] = useState<string>("all");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [undoingId, setUndoingId] = useState<string | null>(null);
+  const [actionErr, setActionErr] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -119,40 +138,157 @@ export function HistoryView({
       await onUnlockKey(key, rememberMode);
       setPassphrase("");
     } catch (err) {
-      setUnlockErr(String(err));
+      setUnlockErr(formatUserError(err));
     } finally {
       setUnlockBusy(false);
     }
   };
 
-  const filtered = logs.filter((l) =>
-    statusFilter === "all" ? true : l.status === statusFilter,
+  const revertedTargetIds = new Set(
+    logs.map((l) => l.reverted_log_id).filter((id): id is string => Boolean(id)),
   );
+
+  const handleUndo = async (row: EncryptedPrintLogRow) => {
+    if (!groupKey) return;
+    setActionErr(null);
+    setUndoingId(row.id);
+    try {
+      const dec = decryptedMap[row.id]?.payload;
+      let reverseDeductions: UndoDeductionEntry[] = [];
+      if (dec?.undo_deductions && dec.undo_deductions.length > 0) {
+        reverseDeductions = dec.undo_deductions.map((d) => ({
+          user_id: d.user_id,
+          grams: round2(-Number(d.grams)),
+        }));
+      } else {
+        const partner = members.find((m) => m.user_id !== row.user_id);
+        const total = Number(row.grams_deducted);
+        if (dec?.assignment === "split5050" && partner) {
+          const half = round2(total / 2);
+          reverseDeductions = [
+            { user_id: row.user_id, grams: -half },
+            { user_id: partner.user_id, grams: -round2(total - half) },
+          ];
+        } else if (dec?.assignment === "partner_user" && partner && row.user_id === myUserId) {
+          reverseDeductions = [{ user_id: partner.user_id, grams: -total }];
+        } else {
+          reverseDeductions = [{ user_id: row.user_id, grams: -total }];
+        }
+      }
+
+      const undoPayload: PrintLogPayload = {
+        filename: `Annullamento: ${dec?.filename ?? "Operazione"}`,
+        total_layers: 0,
+        stopped_at_layer: null,
+        slot_breakdown_grams: {},
+        expected_grams: -Number(row.grams_deducted),
+        actual_grams: -Number(row.grams_deducted),
+        saved_grams: 0,
+        assignment: dec?.assignment ?? "self_user",
+        stop_reason: "Annullamento manuale",
+        notes: `Ripristinati ${Math.abs(Number(row.grams_deducted)).toFixed(1)}g`,
+      };
+
+      const { ciphertextB64, nonceB64 } = await encryptLogPayload(
+        groupKey,
+        undoPayload,
+        group.id,
+        row.spool_id,
+      );
+
+      const { error } = await supabase.rpc("undo_print_log", {
+        p_undo_log_id: crypto.randomUUID(),
+        p_target_log_id: row.id,
+        p_group_id: group.id,
+        p_spool_id: row.spool_id,
+        p_grams_delta: -Number(row.grams_deducted),
+        p_encrypted_payload: ciphertextB64,
+        p_nonce: nonceB64,
+        p_reverse_deductions: reverseDeductions,
+      });
+      if (error) throw new Error(error.message);
+      await onDone();
+    } catch (err) {
+      setActionErr(formatUserError(err));
+    } finally {
+      setUndoingId(null);
+    }
+  };
+
+  const qLower = searchQuery.trim().toLowerCase();
+  const filtered = logs.filter((l) => {
+    if (statusFilter !== "all" && l.status !== statusFilter) return false;
+    if (!qLower) return true;
+    const spoolName = spools.find((s) => s.id === l.spool_id)?.name ?? "";
+    const dec = decryptedMap[l.id]?.payload;
+    return (
+      spoolName.toLowerCase().includes(qLower) ||
+      (dec?.filename ?? "").toLowerCase().includes(qLower) ||
+      (dec?.notes ?? "").toLowerCase().includes(qLower)
+    );
+  });
+
+  const handleExportCsv = () => {
+    const headers = [
+      "Data",
+      "Stato",
+      "File",
+      "Bobina",
+      "Membro",
+      "Grammi",
+      "Risparmiati",
+      "Note",
+    ];
+    const rows = filtered.map((row) => {
+      const dec = decryptedMap[row.id]?.payload;
+      const spoolName = spools.find((s) => s.id === row.spool_id)?.name ?? "Bobina";
+      const userName = members.find((m) => m.user_id === row.user_id)?.display_name ?? "Membro";
+      return [
+        new Date(row.created_at).toISOString(),
+        row.status,
+        dec?.filename ?? "(cifrato)",
+        spoolName,
+        userName,
+        Number(row.grams_deducted).toFixed(2),
+        Number(dec?.saved_grams ?? 0).toFixed(2),
+        dec?.notes ?? "",
+      ]
+        .map(csvCell)
+        .join(",");
+    });
+    const csv = `\uFEFF${headers.join(",")}\n${rows.join("\n")}`;
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `spoolsplit-storico-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
 
   const badge = (status: string) => {
     switch (status) {
       case "completed":
-        return { label: "Completata", cls: "bg-[#34D399]/15 text-[#6EE7B7] border-[#34D399]/40" };
+        return { label: "Completata", cls: "bg-[var(--ok-soft)] text-[var(--ok)]" };
       case "cancelled":
-        return { label: "Annullata", cls: "bg-[#F04438]/15 text-[#FCA5A5] border-[#F04438]/40" };
+        return { label: "Annullata", cls: "bg-[var(--danger-soft)] text-[var(--danger)]" };
+      case "reverted":
+        return { label: "Annullamento", cls: "bg-[var(--warn-soft)] text-[var(--warn)]" };
       default:
-        return { label: "Rettifica", cls: "bg-[#5BC0EB]/15 text-[#7AD0F2] border-[#5BC0EB]/40" };
+        return { label: "Rettifica", cls: "bg-[var(--partner-soft)] text-[var(--partner)]" };
     }
   };
 
   return (
     <div className="space-y-3">
       {!groupKey ? (
-        <form
-          onSubmit={handleUnlock}
-          className="rounded-2xl border border-[#2E2A26] bg-[#181614] p-3.5 space-y-2.5"
-        >
-          <div className="flex items-center gap-2 text-xs font-semibold text-[#F3EFEA]">
-            <KeyRound className="w-4 h-4 text-[#FF5C1B]" />
+        <form onSubmit={handleUnlock} className="apple-surface rounded-2xl p-4 space-y-2.5">
+          <div className="flex items-center gap-2 text-xs font-semibold text-[var(--ink-1)]">
+            <KeyRound className="w-4 h-4 text-[var(--accent)]" />
             Sblocca dettagli log con Passphrase
           </div>
-          <p className="text-[11px] text-[#A8A095] leading-relaxed">
-            Opzionale: decifra nomi file, layer di stop e note solo sul tuo dispositivo con Argon2id + AES-256-GCM.
+          <p className="text-[11px] text-[var(--ink-2)] leading-relaxed">
+            Decifra nomi file, layer di stop e note solo sul tuo dispositivo con Argon2id + AES-256-GCM.
           </p>
           <div className="flex gap-2">
             <input
@@ -161,27 +297,27 @@ export function HistoryView({
               value={passphrase}
               onChange={(e) => setPassphrase(e.target.value)}
               placeholder="Passphrase condivisa..."
-              className="flex-1 rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-3 py-2 text-xs text-[#F3EFEA]"
+              className="flex-1 rounded-xl bg-[var(--surface-well)] border border-[var(--hairline)] px-3 py-2 text-xs text-[var(--ink-1)]"
             />
             <button
               type="submit"
               disabled={unlockBusy}
-              className="tactile-btn px-3.5 py-2 rounded-xl bg-[#FF5C1B] hover:bg-[#E54D10] disabled:opacity-50 text-xs font-semibold text-[#11100F] inline-flex items-center gap-1.5 cursor-pointer"
+              className="tactile-btn px-3.5 py-2 rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-50 text-xs font-semibold text-[var(--accent-fg)] inline-flex items-center gap-1.5 cursor-pointer"
             >
               <Unlock className="w-3.5 h-3.5" />
               {unlockBusy ? "Sblocco..." : "Sblocca"}
             </button>
           </div>
-          <div className="flex flex-wrap gap-3 text-[11px] text-[#A8A095]">
+          <div className="flex flex-wrap gap-3 text-[11px] text-[var(--ink-2)]">
             <label className="flex items-center gap-1.5 cursor-pointer">
               <input
                 type="radio"
                 name="web-remember-mode"
                 checked={rememberMode === "device"}
                 onChange={() => setRememberMode("device")}
-                className="accent-[#FF5C1B]"
+                className="accent-[var(--accent)]"
               />
-              Ricorda chiave sblocco su questo dispositivo
+              Ricorda su questo dispositivo
             </label>
             <label className="flex items-center gap-1.5 cursor-pointer">
               <input
@@ -189,7 +325,7 @@ export function HistoryView({
                 name="web-remember-mode"
                 checked={rememberMode === "session"}
                 onChange={() => setRememberMode("session")}
-                className="accent-[#FF5C1B]"
+                className="accent-[var(--accent)]"
               />
               Solo questa scheda
             </label>
@@ -199,34 +335,65 @@ export function HistoryView({
                 name="web-remember-mode"
                 checked={rememberMode === "none"}
                 onChange={() => setRememberMode("none")}
-                className="accent-[#FF5C1B]"
+                className="accent-[var(--accent)]"
               />
               Non salvare
             </label>
           </div>
           {unlockErr && (
-            <p role="alert" className="text-xs text-[#FCA5A5]">
+            <p role="alert" className="text-xs text-[var(--danger)]">
               {unlockErr}
             </p>
           )}
         </form>
       ) : (
-        <div className="flex items-center justify-between rounded-xl border border-[#34D399]/35 bg-[#34D399]/10 px-3 py-2 text-xs">
-          <span className="inline-flex items-center gap-1.5 text-[#6EE7B7] font-medium">
+        <div className="flex items-center justify-between rounded-xl bg-[var(--ok-soft)] px-3 py-2 text-xs">
+          <span className="inline-flex items-center gap-1.5 text-[var(--ok)] font-medium">
             <ShieldCheck className="w-4 h-4" />
             Log decifrati sul dispositivo
           </span>
           <button
             type="button"
             onClick={onLockKey}
-            className="tactile-btn inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#0C0B0A] border border-[#2E2A26] text-[#E6DFD6] cursor-pointer"
+            className="tactile-btn inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--surface-card)] border border-[var(--hairline)] text-[var(--ink-1)] cursor-pointer"
           >
             <Lock className="w-3 h-3" /> Blocca
           </button>
         </div>
       )}
 
-      {/* Filter pills */}
+      {actionErr && (
+        <div
+          role="alert"
+          className="rounded-xl bg-[var(--danger-soft)] px-3 py-2 text-xs text-[var(--danger)]"
+        >
+          {actionErr}
+        </div>
+      )}
+
+      {/* Search + Export + Filter pills */}
+      <div className="flex flex-wrap items-center gap-2">
+        <label className="relative flex-1 min-w-[180px]">
+          <Search className="w-3.5 h-3.5 text-[var(--ink-3)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            type="search"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Cerca file, bobina o nota..."
+            className="w-full rounded-xl bg-[var(--surface-card)] border border-[var(--hairline)] pl-8 pr-3 py-1.5 text-xs text-[var(--ink-1)]"
+          />
+        </label>
+        <button
+          type="button"
+          onClick={handleExportCsv}
+          disabled={filtered.length === 0}
+          className="tactile-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[var(--surface-card)] border border-[var(--hairline)] text-xs font-medium text-[var(--ink-1)] disabled:opacity-45 cursor-pointer"
+        >
+          <Download className="w-3.5 h-3.5 text-[var(--accent)]" />
+          Esporta CSV
+        </button>
+      </div>
+
       <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
         {[
           { id: "all", label: "Tutti" },
@@ -240,8 +407,8 @@ export function HistoryView({
             onClick={() => setStatusFilter(f.id)}
             className={`tactile-btn px-3 py-1 rounded-full text-xs font-medium border shrink-0 cursor-pointer ${
               statusFilter === f.id
-                ? "bg-[#FF5C1B] border-[#FF5C1B] text-[#11100F] font-semibold"
-                : "bg-[#181614] border-[#2E2A26] text-[#A8A095] hover:text-[#F3EFEA]"
+                ? "bg-[var(--accent)] border-transparent text-[var(--accent-fg)] font-semibold"
+                : "bg-[var(--surface-card)] border-[var(--hairline)] text-[var(--ink-2)] hover:text-[var(--ink-1)]"
             }`}
           >
             {f.label}
@@ -250,7 +417,7 @@ export function HistoryView({
       </div>
 
       {filtered.length === 0 ? (
-        <div className="rounded-2xl border border-dashed border-[#2E2A26] bg-[#181614] p-6 text-center text-xs text-[#A8A095]">
+        <div className="apple-surface rounded-2xl border-dashed p-6 text-center text-xs text-[var(--ink-2)]">
           Nessun log presente per questo filtro.
         </div>
       ) : (
@@ -263,45 +430,85 @@ export function HistoryView({
               members.find((m) => m.user_id === row.user_id)?.display_name ?? "Membro";
             const dec = decryptedMap[row.id];
             const saved = dec?.payload?.saved_grams ?? 0;
+            const isRevertedTarget = revertedTargetIds.has(row.id);
+            const canUndo =
+              Boolean(groupKey) &&
+              row.status !== "reverted" &&
+              !row.reverted_log_id &&
+              !isRevertedTarget &&
+              Math.abs(Number(row.grams_deducted)) > 0.01;
 
             return (
-              <div
-                key={row.id}
-                className="rounded-2xl border border-[#2E2A26] bg-[#181614] p-3.5 space-y-1.5"
-              >
+              <div key={row.id} className="apple-surface rounded-2xl p-3.5 space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="font-mono text-xs text-[#F3EFEA] truncate">
+                  <span className="text-xs font-medium text-[var(--ink-1)] truncate">
                     {dec?.payload ? dec.payload.filename : "Dettagli cifrati (E2EE)"}
                   </span>
-                  <span className={`px-2 py-0.5 text-[11px] rounded-full border shrink-0 ${b.cls}`}>
-                    {b.label}
-                  </span>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {isRevertedTarget && (
+                      <span className="px-2 py-0.5 text-[10px] rounded-full bg-[var(--surface-well)] text-[var(--ink-3)]">
+                        Annullata
+                      </span>
+                    )}
+                    <span className={`px-2 py-0.5 text-[11px] font-medium rounded-full ${b.cls}`}>
+                      {b.label}
+                    </span>
+                  </div>
                 </div>
 
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#A8A095]">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--ink-2)]">
                   <span>
-                    {spoolName} · <strong className="text-[#E6DFD6]">{userName}</strong>
+                    {spoolName} · <strong className="text-[var(--ink-1)]">{userName}</strong>
                     {dec?.payload?.stopped_at_layer != null &&
+                      dec.payload.total_layers > 0 &&
                       ` · Stop L${dec.payload.stopped_at_layer}/${dec.payload.total_layers}`}
                   </span>
-                  <span className="font-mono tabular-nums">
-                    Scalati{" "}
-                    <strong className="text-[#F3EFEA]">
-                      {Number(row.grams_deducted).toFixed(1)}g
+                  <span className="tabular-nums">
+                    {Number(row.grams_deducted) < 0 ? "Ripristinati" : "Scalati"}{" "}
+                    <strong className="text-[var(--ink-1)]">
+                      {Math.abs(Number(row.grams_deducted)).toFixed(1)}g
                     </strong>
                     {row.status === "cancelled" && saved > 0.05 && (
-                      <span className="ml-1.5 text-[#34D399] font-medium">
+                      <span className="ml-1.5 text-[var(--ok)] font-medium">
                         (risparmiati {saved.toFixed(1)}g)
                       </span>
                     )}
                   </span>
                 </div>
 
-                {dec?.error && <p className="text-[11px] text-[#E0A44B]">{dec.error}</p>}
+                {dec?.error && (
+                  <div className="flex items-center justify-between gap-2 pt-1 text-[11px] text-[var(--warn)]">
+                    <span>{dec.error}</span>
+                    <button
+                      type="button"
+                      onClick={onLockKey}
+                      className="underline font-medium cursor-pointer"
+                    >
+                      Reinserisci passphrase
+                    </button>
+                  </div>
+                )}
 
-                <div className="flex items-center justify-between text-[11px] text-[#908980]">
+                <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--ink-3)] pt-0.5">
                   <span>{new Date(row.created_at).toLocaleString("it-IT")}</span>
-                  {dec?.payload?.notes && <span>{dec.payload.notes}</span>}
+                  <div className="flex items-center gap-2">
+                    {dec?.payload?.notes && (
+                      <span className="text-[var(--ink-2)] truncate max-w-[200px]">
+                        {dec.payload.notes}
+                      </span>
+                    )}
+                    {canUndo && (
+                      <button
+                        type="button"
+                        disabled={undoingId === row.id}
+                        onClick={() => handleUndo(row)}
+                        className="tactile-btn inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-[var(--surface-well)] hover:border-[var(--hairline-strong)] border border-[var(--hairline)] text-[var(--ink-1)] cursor-pointer disabled:opacity-50"
+                      >
+                        <RotateCcw className="w-3 h-3 text-[var(--accent)]" />
+                        {undoingId === row.id ? "..." : "Annulla"}
+                      </button>
+                    )}
+                  </div>
                 </div>
               </div>
             );

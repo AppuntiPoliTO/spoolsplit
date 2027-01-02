@@ -133,6 +133,7 @@ describe("SpoolSplit Partial / Scale / Zero-Gram Setup & Friend Balance Math", (
     );
 
     expect(balance.net_grams_owed_to_me).toBe(-14.5);
+    expect(balance.net_eur_owed_to_me).toBe(0);
     expect(balance.per_spool_debts).toHaveLength(2);
     expect(balance.per_spool_debts[0]).toEqual({
       spool_id: "sp1",
@@ -140,6 +141,30 @@ describe("SpoolSplit Partial / Scale / Zero-Gram Setup & Friend Balance Math", (
       debtor_user_id: ME,
       creditor_user_id: PARTNER,
       amount_grams: 24.5,
+      amount_eur: null,
     });
+  });
+
+  it("computes EUR debt alongside grams when cost_eur is provided", () => {
+    const balance = computeFriendBalanceFromQuotas(
+      [
+        {
+          id: "sp1",
+          name: "PLA Nero",
+          archived: false,
+          initial_total_grams: 1000,
+          cost_eur: 20,
+          quotas: [
+            { user_id: ME, remaining_grams: -50 },
+            { user_id: PARTNER, remaining_grams: 300 },
+          ],
+        },
+      ],
+      ME,
+      PARTNER,
+    );
+    expect(balance.net_grams_owed_to_me).toBe(-50);
+    expect(balance.net_eur_owed_to_me).toBe(-1);
+    expect(balance.per_spool_debts[0].amount_eur).toBe(1);
   });
 });

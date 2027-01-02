@@ -2,58 +2,106 @@
 
 @layer base {
   :root {
-    color-scheme: dark;
-    --bg-bench: #11100f;
-    --bg-chassis: #181614;
-    --bg-bay: #1e1b18;
-    --bg-well: #0c0b0a;
-    --border-hairline: #2e2a26;
-    --border-strong: #433d37;
-    --ink-primary: #f3efea;
-    --ink-secondary: #a8a095;
-    --ink-muted: #908980;
-    --signal-orange: #ff5c1b;
-    --signal-brass: #e0a44b;
-    --signal-ice: #5bc0eb;
-    --signal-ok: #34d399;
-    --signal-err: #f04438;
     --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
     --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
     --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
 
-    font-family: "IBM Plex Sans", system-ui, -apple-system, sans-serif;
-    background-color: var(--bg-bench);
-    color: var(--ink-primary);
+    color-scheme: light;
+    --surface-canvas: #f5f5f7;
+    --surface-sidebar: rgba(242, 242, 247, 0.84);
+    --surface-card: #ffffff;
+    --surface-elevated: #ffffff;
+    --surface-well: #ececef;
+    --hairline: rgba(0, 0, 0, 0.08);
+    --hairline-strong: rgba(0, 0, 0, 0.15);
+    --ink-1: #1d1d1f;
+    --ink-2: #636366;
+    --ink-3: #86868b;
+    --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.04), 0 8px 24px rgba(0, 0, 0, 0.05);
+    --shadow-sheet: 0 20px 60px rgba(0, 0, 0, 0.18), 0 2px 8px rgba(0, 0, 0, 0.06);
+
+    --accent: #007aff;
+    --accent-hover: #0066d6;
+    --accent-soft: rgba(0, 122, 255, 0.12);
+    --accent-fg: #ffffff;
+    --ok: #248a3d;
+    --ok-soft: rgba(52, 199, 89, 0.14);
+    --warn: #ad5000;
+    --warn-soft: rgba(255, 159, 10, 0.14);
+    --danger: #d70015;
+    --danger-soft: rgba(255, 59, 48, 0.12);
+    --partner: #0071a4;
+    --partner-soft: rgba(50, 173, 230, 0.14);
+
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Segoe UI Variable", system-ui, sans-serif;
+    background-color: var(--surface-canvas);
+    color: var(--ink-1);
+  }
+
+  [data-theme="dark"] {
+    color-scheme: dark;
+    --surface-canvas: #161618;
+    --surface-sidebar: rgba(28, 28, 30, 0.84);
+    --surface-card: #1f1f22;
+    --surface-elevated: #28282c;
+    --surface-well: #121214;
+    --hairline: rgba(255, 255, 255, 0.09);
+    --hairline-strong: rgba(255, 255, 255, 0.17);
+    --ink-1: #f5f5f7;
+    --ink-2: #a1a1a6;
+    --ink-3: #7a7a80;
+    --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.32), 0 10px 28px rgba(0, 0, 0, 0.24);
+    --shadow-sheet: 0 24px 64px rgba(0, 0, 0, 0.55), 0 2px 10px rgba(0, 0, 0, 0.3);
+
+    --accent: #0a84ff;
+    --accent-hover: #2994ff;
+    --accent-soft: rgba(10, 132, 255, 0.16);
+    --accent-fg: #ffffff;
+    --ok: #30d158;
+    --ok-soft: rgba(48, 209, 88, 0.15);
+    --warn: #ff9f0a;
+    --warn-soft: rgba(255, 159, 10, 0.16);
+    --danger: #ff453a;
+    --danger-soft: rgba(255, 69, 58, 0.16);
+    --partner: #64d2ff;
+    --partner-soft: rgba(100, 210, 255, 0.16);
+  }
+
+  [data-accent="orange"] { --accent: #d94e0f; --accent-hover: #bf4209; --accent-soft: rgba(217, 78, 15, 0.13); }
+  [data-theme="dark"][data-accent="orange"] { --accent: #ff6929; --accent-hover: #ff7f47; --accent-soft: rgba(255, 105, 41, 0.18); }
+
+  [data-accent="indigo"] { --accent: #5856d6; --accent-hover: #4947c0; --accent-soft: rgba(88, 86, 214, 0.13); }
+  [data-theme="dark"][data-accent="indigo"] { --accent: #5e5ce6; --accent-hover: #7472ed; --accent-soft: rgba(94, 92, 230, 0.18); }
+
+  [data-accent="teal"] { --accent: #0c7b93; --accent-hover: #096478; --accent-soft: rgba(12, 123, 147, 0.13); }
+  [data-theme="dark"][data-accent="teal"] { --accent: #40c8e0; --accent-hover: #5ad3e8; --accent-soft: rgba(64, 200, 224, 0.18); --accent-fg: #0b1417; }
+
+  [data-accent="green"] { --accent: #248a3d; --accent-hover: #1d7332; --accent-soft: rgba(36, 138, 61, 0.13); }
+  [data-theme="dark"][data-accent="green"] { --accent: #30d158; --accent-hover: #48db6c; --accent-soft: rgba(48, 209, 88, 0.18); --accent-fg: #08170d; }
+
+  [data-accent="pink"] { --accent: #c91e4e; --accent-hover: #ad1842; --accent-soft: rgba(201, 30, 78, 0.13); }
+  [data-theme="dark"][data-accent="pink"] { --accent: #ff375f; --accent-hover: #ff5275; --accent-soft: rgba(255, 55, 95, 0.18); }
+
+  body {
+    background-color: var(--surface-canvas);
+    color: var(--ink-1);
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   }
 
   * {
     scrollbar-width: thin;
-    scrollbar-color: #37322d #11100f;
-  }
-
-  *::-webkit-scrollbar {
-    width: 8px;
-    height: 8px;
-  }
-
-  *::-webkit-scrollbar-track {
-    background: #11100f;
-  }
-
-  *::-webkit-scrollbar-thumb {
-    background-color: #37322d;
-    border-radius: 9999px;
-    border: 2px solid #11100f;
+    scrollbar-color: var(--hairline-strong) transparent;
   }
 
   :focus-visible {
-    outline: 2px solid var(--signal-orange);
+    outline: 2px solid var(--accent);
     outline-offset: 2px;
   }
-}
 
-.font-mono {
-  font-family: "Azeret Mono", ui-monospace, SFMono-Regular, monospace;
+  ::selection {
+    background-color: var(--accent-soft);
+    color: var(--ink-1);
+  }
 }
 
 .tabular-nums {
@@ -64,12 +112,24 @@
   padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
 }
 
+.apple-surface {
+  background-color: var(--surface-card);
+  border: 1px solid var(--hairline);
+  box-shadow: var(--shadow-card);
+}
+
+.apple-well {
+  background-color: var(--surface-well);
+  border: 1px solid var(--hairline);
+}
+
 .tactile-btn {
   transition:
     transform 140ms var(--ease-out),
     background-color 150ms var(--ease-out),
     border-color 150ms var(--ease-out),
-    color 150ms var(--ease-out);
+    color 150ms var(--ease-out),
+    opacity 150ms var(--ease-out);
 }
 
 .tactile-btn:active:not(:disabled) {
@@ -78,8 +138,29 @@
 
 @media (hover: hover) and (pointer: fine) {
   .tactile-card {
-    transition: border-color 180ms var(--ease-out);
+    transition: border-color 180ms var(--ease-out), transform 180ms var(--ease-out);
   }
+  .tactile-card:hover {
+    border-color: var(--hairline-strong);
+  }
+}
+
+@keyframes sheetIn {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.apple-sheet {
+  background-color: var(--surface-elevated);
+  border: 1px solid var(--hairline-strong);
+  box-shadow: var(--shadow-sheet);
+  animation: sheetIn 220ms var(--ease-drawer) both;
 }
 
 @keyframes spoolSpin {
@@ -100,8 +181,19 @@
   .spool-spin {
     animation: none;
   }
+  .apple-sheet {
+    animation: fadeOnly 180ms ease-out both;
+  }
   .tactile-btn,
   .tactile-card {
-    transition: none;
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, opacity 140ms ease;
   }
+  .tactile-btn:active:not(:disabled) {
+    transform: none;
+  }
+}
+
+@keyframes fadeOnly {
+  from { opacity: 0; }
+  to { opacity: 1; }
 }

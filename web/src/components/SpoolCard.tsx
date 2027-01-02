@@ -106,10 +106,10 @@ export function SpoolCard({
   }, [confirmArchive]);
 
   const borderClass = isCritical || myHasDebt || partnerHasDebt
-    ? "border-[#F04438]/65"
+    ? "border-[var(--danger)]/55"
     : spool.needs_setup || isWarning
-      ? "border-[#E0A44B]/60"
-      : "border-[#2E2A26]";
+      ? "border-[var(--warn)]/55"
+      : "";
 
   const handleArchiveClick = async () => {
     if (!confirmArchive) {
@@ -127,33 +127,42 @@ export function SpoolCard({
 
   return (
     <article
-      className={`tactile-card rounded-2xl border ${borderClass} bg-[#1E1B18] p-3.5 space-y-3`}
+      className={`apple-surface tactile-card rounded-2xl p-4 space-y-3 ${borderClass}`}
     >
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0">
           <div className="flex items-center gap-2">
             {spool.ace_slot !== null ? (
-              <span className="px-2 py-0.5 rounded-md font-mono text-[11px] font-semibold bg-[#FF5C1B]/15 border border-[#FF5C1B]/45 text-[#FF8A5C] tabular-nums shrink-0">
+              <span className="px-2 py-0.5 rounded-md text-[11px] font-semibold bg-[var(--accent-soft)] text-[var(--accent)] tabular-nums shrink-0">
                 ACE 0{spool.ace_slot}
               </span>
             ) : spool.last_ace_slot ? (
-              <span className="px-2 py-0.5 rounded-md font-mono text-[11px] bg-[#11100F] border border-[#2E2A26] text-[#A8A095] tabular-nums shrink-0">
+              <span className="px-2 py-0.5 rounded-md text-[11px] bg-[var(--surface-well)] border border-[var(--hairline)] text-[var(--ink-2)] tabular-nums shrink-0">
                 Ex ACE 0{spool.last_ace_slot}
               </span>
             ) : null}
-            <h3 className="text-sm font-semibold text-[#F3EFEA] truncate">{spool.name}</h3>
+            <h3 className="text-[14px] font-semibold text-[var(--ink-1)] tracking-tight truncate">
+              {spool.name}
+            </h3>
           </div>
-          <p className="text-[11px] text-[#A8A095] mt-1 font-mono tabular-nums">
-            {spool.material} · Fisica{" "}
-            <strong className="text-[#F3EFEA]">{totalRemaining.toFixed(1)}g</strong>/
-            {totalInitial.toFixed(0)}g
+          <p className="text-[11px] text-[var(--ink-2)] mt-1 tabular-nums flex items-center gap-1.5 flex-wrap">
+            <span>
+              {spool.material} · Fisica{" "}
+              <strong className="text-[var(--ink-1)]">{totalRemaining.toFixed(1)}g</strong>/
+              {totalInitial.toFixed(0)}g
+            </span>
+            {spool.cost_eur != null && spool.cost_eur > 0 && (
+              <span className="px-1.5 py-0.5 rounded-md bg-[var(--surface-well)] text-[var(--ink-2)]">
+                €{Number(spool.cost_eur).toFixed(2)}
+              </span>
+            )}
           </p>
         </div>
 
         <button
           type="button"
           onClick={() => onOpenModal(spool, spool.needs_setup ? "calibrate" : "edit")}
-          className="tactile-btn min-h-[44px] min-w-[44px] sm:min-h-0 sm:min-w-0 inline-flex items-center justify-center p-1.5 rounded-lg bg-[#11100F] hover:bg-[#2A2521] border border-[#2E2A26] text-[#A8A095] hover:text-[#F3EFEA] shrink-0 cursor-pointer"
+          className="tactile-btn min-h-[44px] min-w-[44px] sm:min-h-0 sm:min-w-0 inline-flex items-center justify-center p-1.5 rounded-lg bg-[var(--surface-well)] hover:border-[var(--hairline-strong)] border border-[var(--hairline)] text-[var(--ink-2)] hover:text-[var(--ink-1)] shrink-0 cursor-pointer"
           title="Calibra, modifica o rettifica grammi"
           aria-label={`Modifica ${spool.name}`}
         >
@@ -162,8 +171,8 @@ export function SpoolCard({
       </div>
 
       {spool.needs_setup && (
-        <div className="rounded-xl border border-[#E0A44B]/50 bg-[#E0A44B]/10 p-2.5 space-y-2 text-xs">
-          <div className="flex items-center gap-1.5 text-[#F2C374] font-medium">
+        <div className="rounded-xl bg-[var(--warn-soft)] p-2.5 space-y-2 text-xs">
+          <div className="flex items-center gap-1.5 text-[var(--warn)] font-medium">
             <Scale className="w-3.5 h-3.5 shrink-0" />
             <span>Da calibrare — Setup iniziale</span>
           </div>
@@ -179,7 +188,7 @@ export function SpoolCard({
                   setBusy(false);
                 }
               }}
-              className="tactile-btn inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#34D399]/18 hover:bg-[#34D399]/28 border border-[#34D399]/40 text-[#6EE7B7] font-medium disabled:opacity-50 cursor-pointer"
+              className="tactile-btn inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--ok-soft)] text-[var(--ok)] font-semibold disabled:opacity-50 cursor-pointer"
             >
               <CheckCircle2 className="w-3 h-3" />
               È nuova ({totalInitial.toFixed(0)}g · {(totalInitial / 2).toFixed(0)}/
@@ -188,7 +197,7 @@ export function SpoolCard({
             <button
               type="button"
               onClick={() => onOpenModal(spool, "calibrate")}
-              className="tactile-btn px-2.5 py-1 rounded-lg bg-[#FF5C1B] hover:bg-[#E54D10] text-[#11100F] font-semibold cursor-pointer"
+              className="tactile-btn px-2.5 py-1 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--accent-fg)] font-semibold cursor-pointer"
             >
               Imposta peso reale / Parziale
             </button>
@@ -199,21 +208,21 @@ export function SpoolCard({
       {isCritical && (
         <span
           ref={pulseRef}
-          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#F04438]/15 border border-[#F04438]/45 text-xs font-medium text-[#FECACA]"
+          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--danger-soft)] text-xs font-medium text-[var(--danger)]"
         >
-          <AlertCircle className="w-3.5 h-3.5 text-[#F04438] shrink-0" />
+          <AlertCircle className="w-3.5 h-3.5 shrink-0" />
           Quasi finito il tuo mezzo chilo!
         </span>
       )}
 
       {isWarning && (
-        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#E0A44B]/15 border border-[#E0A44B]/45 text-xs font-medium text-[#F2C374]">
-          <AlertCircle className="w-3.5 h-3.5 text-[#E0A44B] shrink-0" />
+        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--warn-soft)] text-xs font-medium text-[var(--warn)]">
+          <AlertCircle className="w-3.5 h-3.5 shrink-0" />
           Sotto 100g nella tua quota
         </span>
       )}
 
-      {/* Center: SpoolDial + Split 50/50 Vernier Meters */}
+      {/* Center: SpoolDial + Split 50/50 Meters */}
       <div className="flex items-center gap-3.5">
         <SpoolDial
           colorHex={spool.color_hex}
@@ -230,40 +239,39 @@ export function SpoolCard({
           {myQuota && (
             <div className="space-y-1">
               <div className="flex items-center justify-between gap-1 text-xs">
-                <span className="text-[#F3EFEA] font-medium truncate">
+                <span className="text-[var(--ink-1)] font-medium truncate">
                   {myName} (Tu)
                 </span>
                 <span
-                  className={`font-mono tabular-nums font-semibold shrink-0 ${
+                  className={`tabular-nums font-semibold shrink-0 ${
                     myHasDebt || isCritical
-                      ? "text-[#F04438]"
+                      ? "text-[var(--danger)]"
                       : isWarning
-                        ? "text-[#F2C374]"
-                        : "text-[#F3EFEA]"
+                        ? "text-[var(--warn)]"
+                        : "text-[var(--ink-1)]"
                   }`}
                 >
                   <AnimatedGrams value={myRemaining} decimals={1} />{" "}
-                  <span className="text-[#A8A095] font-normal">
+                  <span className="text-[var(--ink-2)] font-normal">
                     /{myInitial.toFixed(0)}
                   </span>
                 </span>
               </div>
               {myHasDebt && (
-                <p className="text-[11px] font-mono text-[#F04438] tabular-nums">
+                <p className="text-[11px] font-medium text-[var(--danger)] tabular-nums">
                   Debito quota: {myRemaining.toFixed(1)}g
                 </p>
               )}
-              <div className="h-2 w-full rounded-full bg-[#0C0B0A] overflow-hidden border border-[#2E2A26]">
+              <div className="h-2 w-full rounded-full bg-[var(--surface-well)] overflow-hidden">
                 <div
                   ref={myBarRef}
-                  className={`h-full w-full ${
-                    isCritical
-                      ? "bg-[#F04438]"
-                      : isWarning
-                        ? "bg-[#E0A44B]"
-                        : "bg-[#FF5C1B]"
-                  }`}
+                  className="h-full w-full"
                   style={{
+                    backgroundColor: isCritical
+                      ? "var(--danger)"
+                      : isWarning
+                        ? "var(--warn)"
+                        : "var(--accent)",
                     transformOrigin: "left center",
                     transform: `scaleX(${myPct / 100})`,
                   }}
@@ -275,26 +283,29 @@ export function SpoolCard({
           {partnerQuota ? (
             <div className="space-y-1">
               <div className="flex items-center justify-between gap-1 text-xs">
-                <span className="text-[#A8A095] truncate">{partnerName}</span>
+                <span className="text-[var(--ink-2)] truncate">{partnerName}</span>
                 <span
-                  className={`font-mono tabular-nums shrink-0 ${
-                    partnerHasDebt ? "text-[#F04438] font-semibold" : "text-[#E6DFD6]"
+                  className={`tabular-nums shrink-0 ${
+                    partnerHasDebt
+                      ? "text-[var(--danger)] font-semibold"
+                      : "text-[var(--ink-1)]"
                   }`}
                 >
                   <AnimatedGrams value={partnerRemaining} decimals={1} />{" "}
-                  <span className="text-[#A8A095]">/{partnerInitial.toFixed(0)}</span>
+                  <span className="text-[var(--ink-2)]">/{partnerInitial.toFixed(0)}</span>
                 </span>
               </div>
               {partnerHasDebt && (
-                <p className="text-[11px] font-mono text-[#F04438] tabular-nums">
+                <p className="text-[11px] font-medium text-[var(--danger)] tabular-nums">
                   Debito quota: {partnerRemaining.toFixed(1)}g
                 </p>
               )}
-              <div className="h-2 w-full rounded-full bg-[#0C0B0A] overflow-hidden border border-[#2E2A26]">
+              <div className="h-2 w-full rounded-full bg-[var(--surface-well)] overflow-hidden">
                 <div
                   ref={partnerBarRef}
-                  className="h-full w-full bg-[#5BC0EB]"
+                  className="h-full w-full"
                   style={{
+                    backgroundColor: "var(--partner)",
                     transformOrigin: "left center",
                     transform: `scaleX(${partnerPct / 100})`,
                   }}
@@ -302,13 +313,15 @@ export function SpoolCard({
               </div>
             </div>
           ) : (
-            <p className="text-[11px] text-[#A8A095]">Metà bobina riservata al tuo amico.</p>
+            <p className="text-[11px] text-[var(--ink-2)]">
+              Metà bobina riservata al tuo amico.
+            </p>
           )}
         </div>
       </div>
 
       {/* Quick 1-tap Shelf / ACE mount / Guarded Archive */}
-      <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#2E2A26] text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--hairline)] text-xs">
         {spool.ace_slot !== null ? (
           <button
             type="button"
@@ -321,9 +334,9 @@ export function SpoolCard({
                 setBusy(false);
               }
             }}
-            className="tactile-btn min-h-[44px] sm:min-h-0 inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-[#11100F] hover:bg-[#26221E] border border-[#2E2A26] text-[#E6DFD6] disabled:opacity-50 cursor-pointer"
+            className="tactile-btn min-h-[44px] sm:min-h-0 inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-[var(--surface-well)] hover:border-[var(--hairline-strong)] border border-[var(--hairline)] text-[var(--ink-1)] disabled:opacity-50 cursor-pointer"
           >
-            <PackageOpen className="w-3.5 h-3.5 text-[#5BC0EB]" />
+            <PackageOpen className="w-3.5 h-3.5 text-[var(--partner)]" />
             Togli → Scaffale
           </button>
         ) : (
@@ -332,7 +345,7 @@ export function SpoolCard({
               aria-label={`Seleziona slot ACE Pro per ${spool.name}`}
               value={mountTarget}
               onChange={(e) => setMountTarget(e.target.value)}
-              className="min-h-[44px] sm:min-h-0 rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-2 py-1.5 font-mono text-xs text-[#F3EFEA]"
+              className="min-h-[44px] sm:min-h-0 rounded-xl bg-[var(--surface-well)] border border-[var(--hairline)] px-2 py-1.5 text-xs text-[var(--ink-1)]"
             >
               <option value="1">ACE #1</option>
               <option value="2">ACE #2</option>
@@ -350,7 +363,7 @@ export function SpoolCard({
                   setBusy(false);
                 }
               }}
-              className="tactile-btn min-h-[44px] sm:min-h-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-[#FF5C1B] hover:bg-[#E54D10] text-[#11100F] font-semibold disabled:opacity-50 cursor-pointer"
+              className="tactile-btn min-h-[44px] sm:min-h-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--accent-fg)] font-semibold disabled:opacity-50 cursor-pointer"
             >
               <ArrowUpFromLine className="w-3.5 h-3.5" />
               Rimonta
@@ -364,8 +377,8 @@ export function SpoolCard({
           onClick={handleArchiveClick}
           className={`tactile-btn min-h-[44px] sm:min-h-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border cursor-pointer ${
             confirmArchive
-              ? "bg-[#F04438] border-[#F04438] text-white font-semibold"
-              : "border-transparent text-[#A8A095] hover:text-[#FCA5A5] hover:bg-[#F04438]/10"
+              ? "bg-[var(--danger)] border-[var(--danger)] text-white font-semibold"
+              : "border-transparent text-[var(--ink-2)] hover:text-[var(--danger)] hover:bg-[var(--danger-soft)]"
           }`}
           title={confirmArchive ? "Tocca ancora per confermare" : "Archivia bobina finita"}
         >
