@@ -571,8 +571,6 @@ impl AppState {
             self.apply_remote_claim(claim_opt).await;
         }
 
-        // Best-effort reconciliation of completed/cancelled Cloud projects missed while PC was off
-        self.reconcile_recent_cloud_projects(&encrypted_logs).await;
         let _ = self.recompute_pre_print_warnings().await;
 
         Ok(())
@@ -1422,6 +1420,7 @@ impl AppState {
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(20));
             let mut last_remote_pull = std::time::Instant::now();
+            let mut last_cloud_reconcile: Option<std::time::Instant> = None;
             loop {
                 tokio::select! {
                     _ = interval.tick() => {}
@@ -1478,6 +1477,19 @@ impl AppState {
                         if let Some(group) = state.active_group.read().await.clone() {
                             if state.sync_from_remote(group.id).await.is_ok() {
                                 should_emit = true;
+                            }
+                            let should_reconcile = last_cloud_reconcile
+                                .map(|t| t.elapsed() >= std::time::Duration::from_secs(120))
+                                .unwrap_or(true);
+                            if should_reconcile {
+                                last_cloud_reconcile = Some(std::time::Instant::now());
+                                if let Ok(cached_logs) = state.offline_queue.load_cached_logs(group.id) {
+                                    let _ = tokio::time::timeout(
+                                        std::time::Duration::from_secs(12),
+                                        state.reconcile_recent_cloud_projects(&cached_logs),
+                                    )
+                                    .await;
+                                }
                             }
                         }
                     }

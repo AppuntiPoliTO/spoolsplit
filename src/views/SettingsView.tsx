@@ -32,7 +32,8 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
     snapshot.selected_printer_id ?? "",
   );
   const [showTokenGuide, setShowTokenGuide] = useState(false);
-  const [cloudBusy, setCloudBusy] = useState(false);
+  const [cloudAction, setCloudAction] = useState<null | "save" | "test" | "refresh">(null);
+  const cloudBusy = cloudAction !== null;
   const [cloudNotice, setCloudNotice] = useState<string | null>(null);
   const [diagReport, setDiagReport] = useState<CloudDiagnosticReport | null>(null);
   const [copiedDump, setCopiedDump] = useState(false);
@@ -59,60 +60,91 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
     setSelectedPrinterId(snapshot.selected_printer_id ?? "");
   }, [snapshot.selected_printer_id]);
 
+  const withTimeout = <T,>(promise: Promise<T>, ms: number, msg: string): Promise<T> =>
+    new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(msg)), ms);
+      promise.then(
+        (v) => {
+          clearTimeout(timer);
+          resolve(v);
+        },
+        (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      );
+    });
+
   const handleSaveCloud = async (e: FormEvent) => {
     e.preventDefault();
-    setCloudBusy(true);
+    setCloudAction("save");
     setCloudNotice(null);
     try {
-      const snap = await api.saveAnycubicCloudConfig({
-        rawToken: cloudTokenInput.trim() ? cloudTokenInput.trim() : null,
-        selectedPrinterId: selectedPrinterId || null,
-      });
+      const snap = await withTimeout(
+        api.saveAnycubicCloudConfig({
+          rawToken: cloudTokenInput.trim() ? cloudTokenInput.trim() : null,
+          selectedPrinterId: selectedPrinterId || null,
+        }),
+        20000,
+        "Timeout salvataggio token: controlla connessione Internet e riprova.",
+      );
       onUpdated(snap);
       setCloudTokenInput("");
       setCloudNotice("Token Anycubic cifrato e sincronizzato con il gruppo.");
     } catch (err) {
-      setCloudNotice(`Errore: ${String(err)}`);
+      setCloudNotice(`Errore: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
-      setCloudBusy(false);
+      setCloudAction(null);
     }
   };
 
   const handleTestCloud = async () => {
-    setCloudBusy(true);
+    setCloudAction("test");
     setCloudNotice(null);
     try {
       if (cloudTokenInput.trim()) {
-        const snap = await api.saveAnycubicCloudConfig({
-          rawToken: cloudTokenInput.trim(),
-          selectedPrinterId: selectedPrinterId || null,
-        });
+        const snap = await withTimeout(
+          api.saveAnycubicCloudConfig({
+            rawToken: cloudTokenInput.trim(),
+            selectedPrinterId: selectedPrinterId || null,
+          }),
+          20000,
+          "Timeout salvataggio token prima del test.",
+        );
         onUpdated(snap);
         setCloudTokenInput("");
       }
-      const report = await api.testAnycubicCloudConnection();
+      const report = await withTimeout(
+        api.testAnycubicCloudConnection(),
+        20000,
+        "Timeout connessione Anycubic Cloud (20s).",
+      );
       setDiagReport(report);
       setCloudNotice(report.summary);
       if (!selectedPrinterId && report.printers.length > 0) {
         setSelectedPrinterId(report.printers[0].id);
       }
     } catch (err) {
-      setCloudNotice(`Errore test Cloud: ${String(err)}`);
+      setCloudNotice(`Errore test Cloud: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
-      setCloudBusy(false);
+      setCloudAction(null);
     }
   };
 
   const handleRefreshPrinters = async () => {
-    setCloudBusy(true);
+    setCloudAction("refresh");
     try {
-      const list = await api.fetchCloudPrinters();
+      const list = await withTimeout(
+        api.fetchCloudPrinters(),
+        20000,
+        "Timeout aggiornamento elenco stampanti.",
+      );
       onUpdated({ ...snapshot, cloud_printers: list });
       setCloudNotice(`Trovate ${list.length} stampante/i su Anycubic Cloud.`);
     } catch (err) {
-      setCloudNotice(`Errore elenco stampanti: ${String(err)}`);
+      setCloudNotice(`Errore elenco stampanti: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
-      setCloudBusy(false);
+      setCloudAction(null);
     }
   };
 
@@ -471,7 +503,9 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
               className="tactile-btn px-3 py-2 rounded-xl bg-[#1E1B18] hover:bg-[#26221E] border border-[#2E2A26] text-[#E6DFD6] disabled:opacity-50 cursor-pointer"
               title="Aggiorna elenco stampanti"
             >
-              <RefreshCw className="w-3.5 h-3.5" />
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${cloudAction === "refresh" ? "animate-spin" : ""}`}
+              />
             </button>
           </div>
         </div>
@@ -482,7 +516,7 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
             disabled={cloudBusy}
             className="tactile-btn px-3.5 py-2 rounded-xl bg-[#FF5C1B] hover:bg-[#E54D10] disabled:opacity-50 text-[#11100F] font-semibold cursor-pointer"
           >
-            {cloudBusy ? "Sincronizzazione..." : "Salva & Sincronizza col gruppo"}
+            {cloudAction === "save" ? "Salvataggio..." : "Salva & Sincronizza col gruppo"}
           </button>
           <button
             type="button"
@@ -490,7 +524,7 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
             onClick={handleTestCloud}
             className="tactile-btn px-3.5 py-2 rounded-xl bg-[#1E1B18] hover:bg-[#26221E] border border-[#2E2A26] disabled:opacity-50 text-[#F3EFEA] font-medium cursor-pointer"
           >
-            Test Connessione
+            {cloudAction === "test" ? "Test in corso..." : "Test Connessione"}
           </button>
         </div>
 

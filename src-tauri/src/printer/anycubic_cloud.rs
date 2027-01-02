@@ -109,8 +109,8 @@ impl AnycubicCloudClient {
         on_token_refreshed: Option<TokenRefreshCallback>,
     ) -> Result<Self> {
         let http = Client::builder()
-            .timeout(Duration::from_secs(12))
-            .connect_timeout(Duration::from_secs(6))
+            .timeout(Duration::from_secs(7))
+            .connect_timeout(Duration::from_secs(4))
             .build()
             .context("Inizializzazione client HTTP Anycubic Cloud fallita")?;
 
@@ -369,18 +369,20 @@ impl AnycubicCloudClient {
             "getPrinters": printers_raw,
         });
 
-        if let Ok(statuses_raw) = self
-            .get_json_with_auto_refresh("/work/printer/printersStatus")
-            .await
-        {
+        let info_path = format!("/v2/printer/info?id={}", printer_id);
+        let v2_path = format!("/v2/Printer/status?id={}", printer_id);
+        let (statuses_res, info_res, v2_res) = tokio::join!(
+            self.get_json_with_auto_refresh("/work/printer/printersStatus"),
+            self.get_json_with_auto_refresh(&info_path),
+            self.get_json_with_auto_refresh(&v2_path),
+        );
+
+        if let Ok(statuses_raw) = statuses_res {
             apply_cloud_status_payload(&mut telemetry, &statuses_raw, Some(&printer_id));
             combined_dump["printersStatus"] = statuses_raw;
         }
 
-        if let Ok(info_raw) = self
-            .get_json_with_auto_refresh(&format!("/v2/printer/info?id={}", printer_id))
-            .await
-        {
+        if let Ok(info_raw) = info_res {
             apply_cloud_status_payload(&mut telemetry, &info_raw, Some(&printer_id));
             let info_slots = parse_ace_slots_from_record(info_raw.get("data").unwrap_or(&info_raw));
             if !info_slots.is_empty() {
@@ -390,10 +392,7 @@ impl AnycubicCloudClient {
             combined_dump["printerInfo"] = info_raw;
         }
 
-        if let Ok(v2_status) = self
-            .get_json_with_auto_refresh(&format!("/v2/Printer/status?id={}", printer_id))
-            .await
-        {
+        if let Ok(v2_status) = v2_res {
             apply_cloud_status_payload(&mut telemetry, &v2_status, Some(&printer_id));
             combined_dump["printerStatusV2"] = v2_status;
         }
@@ -407,10 +406,12 @@ impl AnycubicCloudClient {
             .await?;
         let mut projects = parse_projects_list(&raw);
 
-        for proj in projects.iter_mut().take(5) {
-            if let Ok(detail) = self
-                .get_json_with_auto_refresh(&format!("/v2/project/info?id={}", proj.project_id))
-                .await
+        for proj in projects.iter_mut().take(3) {
+            if let Ok(Ok(detail)) = tokio::time::timeout(
+                Duration::from_secs(4),
+                self.get_json_with_auto_refresh(&format!("/v2/project/info?id={}", proj.project_id)),
+            )
+            .await
             {
                 enrich_project_detail(proj, &detail);
             }

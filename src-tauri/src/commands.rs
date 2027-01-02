@@ -16,7 +16,7 @@ use std::io::Cursor;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::Ordering;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tracing::error;
 use uuid::Uuid;
 
@@ -985,24 +985,37 @@ pub async fn save_anycubic_cloud_config(
 
     *state.active_group.write().await = Some(updated_group);
 
-    // Try refreshing printer list & ACE Pro spools immediately with the configured token
-    if let Ok(client) = state.build_cloud_client().await {
-        if let Ok((telemetry, printers, _)) = client.poll_once().await {
-            *state.cloud_printers.write().await = printers;
-            let _ = state
-                .apply_ace_and_printer_sync(
-                    &group.id,
-                    &telemetry.printer_name,
-                    telemetry.printer_online,
-                    &telemetry.ace_slots,
-                )
-                .await;
-        }
-    }
-
     state.restart_printer_monitor(app.clone()).await;
     let snap = state.snapshot().await;
     let _ = app.emit("state:updated", &snap);
+
+    // Kick off initial Cloud/ACE discovery in the background so saving never blocks the UI
+    let bg_app = app.clone();
+    let bg_group_id = group.id;
+    tauri::async_runtime::spawn(async move {
+        let st = bg_app.state::<AppState>();
+        if let Ok(client) = st.build_cloud_client().await {
+            if let Ok(Ok((telemetry, printers, _))) = tokio::time::timeout(
+                std::time::Duration::from_secs(12),
+                client.poll_once(),
+            )
+            .await
+            {
+                *st.cloud_printers.write().await = printers;
+                let _ = st
+                    .apply_ace_and_printer_sync(
+                        &bg_group_id,
+                        &telemetry.printer_name,
+                        telemetry.printer_online,
+                        &telemetry.ace_slots,
+                    )
+                    .await;
+                let bg_snap = st.snapshot().await;
+                let _ = bg_app.emit("state:updated", &bg_snap);
+            }
+        }
+    });
+
     Ok(snap)
 }
 
@@ -1011,7 +1024,13 @@ pub async fn fetch_cloud_printers(
     state: State<'_, AppState>,
 ) -> Result<Vec<AnycubicPrinterSummary>, String> {
     let client = state.build_cloud_client().await.map_err(|e| e.to_string())?;
-    let (printers, _) = client.fetch_printers().await.map_err(|e| e.to_string())?;
+    let (printers, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(14),
+        client.fetch_printers(),
+    )
+    .await
+    .map_err(|_| "Timeout Anycubic Cloud (14s): riprova tra poco.".to_string())?
+    .map_err(|e| e.to_string())?;
     *state.cloud_printers.write().await = printers.clone();
     Ok(printers)
 }
@@ -1022,7 +1041,12 @@ pub async fn test_anycubic_cloud_connection(
     state: State<'_, AppState>,
 ) -> Result<CloudDiagnosticReport, String> {
     let client = state.build_cloud_client().await.map_err(|e| e.to_string())?;
-    let report = client.test_connection().await;
+    let report = tokio::time::timeout(
+        std::time::Duration::from_secs(14),
+        client.test_connection(),
+    )
+    .await
+    .map_err(|_| "Timeout connessione Anycubic Cloud (14s): controlla rete o token.".to_string())?;
     if !report.printers.is_empty() {
         *state.cloud_printers.write().await = report.printers.clone();
         if let Some(group) = state.active_group.read().await.clone() {
@@ -1054,7 +1078,13 @@ pub async fn sync_ace_pro_now(
         .clone()
         .ok_or_else(|| "Nessun gruppo attivo".to_string())?;
     let client = state.build_cloud_client().await.map_err(|e| e.to_string())?;
-    let (telemetry, printers, _) = client.poll_once().await.map_err(|e| e.to_string())?;
+    let (telemetry, printers, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(14),
+        client.poll_once(),
+    )
+    .await
+    .map_err(|_| "Timeout Anycubic Cloud (14s): riprova.".to_string())?
+    .map_err(|e| e.to_string())?;
     *state.cloud_printers.write().await = printers;
 
     state

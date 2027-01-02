@@ -140,9 +140,25 @@ export function LivePrintBanner({
     setSyncErr(null);
     setSyncingAce(true);
     try {
-      onUpdated(await api.syncAceProNow());
+      const snap = await new Promise<BootstrapSnapshot>((resolve, reject) => {
+        const timer = setTimeout(
+          () => reject(new Error("Timeout sincronizzazione ACE Pro (20s).")),
+          20000,
+        );
+        api.syncAceProNow().then(
+          (v) => {
+            clearTimeout(timer);
+            resolve(v);
+          },
+          (err) => {
+            clearTimeout(timer);
+            reject(err);
+          },
+        );
+      });
+      onUpdated(snap);
     } catch (e) {
-      setSyncErr(String(e));
+      setSyncErr(e instanceof Error ? e.message : String(e));
     } finally {
       setSyncingAce(false);
     }
