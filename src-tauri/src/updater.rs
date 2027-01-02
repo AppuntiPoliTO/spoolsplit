@@ -3,7 +3,7 @@ use reqwest::header::{ACCEPT, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const GITHUB_REPO: &str = "AppuntiPoliTO/spoolsplit-site";
+pub const GITHUB_REPO: &str = "AppuntiPoliTO/spoolsplit";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateInfo {
@@ -94,14 +94,16 @@ pub async fn check_github_update() -> Result<UpdateInfo> {
         .get("assets")
         .and_then(|a| a.as_array())
         .and_then(|assets| {
-            assets
-                .iter()
-                .find(|a| {
+            let pick = |predicate: fn(&str) -> bool| {
+                assets.iter().find(|a| {
                     a.get("name")
                         .and_then(|n| n.as_str())
-                        .map(|n| n.to_ascii_lowercase().ends_with(".exe"))
+                        .map(|n| predicate(&n.to_ascii_lowercase()))
                         .unwrap_or(false)
                 })
+            };
+            pick(|n| n.ends_with("setup.exe"))
+                .or_else(|| pick(|n| n.ends_with(".exe") && !n.contains("hook") && !n.contains("launcher")))
                 .and_then(|a| a.get("browser_download_url"))
                 .and_then(|u| u.as_str())
                 .map(|s| s.to_string())

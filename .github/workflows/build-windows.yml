@@ -67,5 +67,6 @@ jobs:
         with:
           files: |
             src-tauri/target/release/bundle/nsis/*.exe
+            src-tauri/target/release/spoolsplit.exe
             src-tauri/target/release/spoolsplit-hook.exe
             src-tauri/target/release/spoolsplit-launcher.exe
