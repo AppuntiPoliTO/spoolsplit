@@ -303,13 +303,15 @@ impl AnycubicCloudClient {
     }
 
     pub async fn fetch_printers(&self) -> Result<(Vec<AnycubicPrinterSummary>, Value)> {
-        let raw = self
-            .get_json_with_auto_refresh("/work/printer/getPrinters")
-            .await?;
+        let (raw_res, all_res) = tokio::join!(
+            self.get_json_with_auto_refresh("/work/printer/getPrinters"),
+            self.get_json_with_auto_refresh("/v2/printer/all"),
+        );
+        let raw = raw_res?;
         let mut printers = parse_printers_list(&raw);
 
-        // Enrich with /v2/printer/all or /v2/printer/info when available to ensure ACE Pro slots are complete
-        if let Ok(all_raw) = self.get_json_with_auto_refresh("/v2/printer/all").await {
+        // Enrich with /v2/printer/all when available to ensure ACE Pro slots are complete
+        if let Ok(all_raw) = all_res {
             let extra = parse_printers_list(&all_raw);
             for p in &mut printers {
                 if let Some(found) = extra.iter().find(|e| e.id == p.id) {
@@ -760,18 +762,33 @@ pub fn apply_cloud_status_payload(
         data
     };
 
-    let project_obj = record
-        .get("project")
-        .or_else(|| record.get("current_print"))
-        .unwrap_or(record);
+    let nested_project = record.get("project").or_else(|| record.get("current_print"));
+    let has_nested_project = nested_project.is_some();
+    let project_obj = nested_project.unwrap_or(record);
 
     let mut changed = false;
+
+    let looks_like_printer = record.get("device_status").is_some()
+        || record.get("machine_name").is_some()
+        || record.get("printer_name").is_some();
+    let fallback_status = if has_nested_project {
+        project_obj
+            .get("status")
+            .or_else(|| project_obj.get("state"))
+    } else {
+        project_obj
+            .get("status")
+            .or_else(|| project_obj.get("state"))
+            .filter(|v| {
+                !looks_like_printer
+                    || matches!(v, Value::String(s) if s.trim().parse::<i64>().is_err())
+            })
+    };
 
     if let Some(status_val) = project_obj
         .get("print_status")
         .or_else(|| record.get("print_status"))
-        .or_else(|| record.get("status"))
-        .or_else(|| record.get("state"))
+        .or(fallback_status)
     {
         if let Some(mapped) = map_cloud_state(status_val) {
             if mapped != t.state {
@@ -781,10 +798,12 @@ pub fn apply_cloud_status_payload(
         }
     }
 
-    if let Some(fname) = extract_string(
-        project_obj,
-        &["filename", "gcode_name", "task_name", "name", "file_name"],
-    ) {
+    let fname_keys: &[&str] = if has_nested_project {
+        &["filename", "gcode_name", "task_name", "name", "file_name"]
+    } else {
+        &["filename", "gcode_name", "task_name", "file_name"]
+    };
+    if let Some(fname) = extract_string(project_obj, fname_keys) {
         if t.filename.as_deref() != Some(fname.as_str()) {
             t.filename = Some(fname);
             changed = true;
@@ -1186,5 +1205,31 @@ mod tests {
         assert_eq!(redacted["nested"]["note"], "[REDACTED]");
         assert_eq!(redacted["nested"]["printer_name"], "Kobra 3");
         assert_eq!(redacted["nested"]["curr_layer"], 12);
+    }
+
+    #[test]
+    fn ignores_top_level_online_status_and_printer_name_when_idle() {
+        let mut t = PrinterTelemetry {
+            state: PrinterState::Idle,
+            printer_online: true,
+            ..Default::default()
+        };
+        let idle_printer_record = serde_json::json!({
+            "code": 1,
+            "data": {
+                "id": "k3-123",
+                "name": "Anycubic Kobra 3 3",
+                "machine_name": "Anycubic Kobra 3",
+                "device_status": 1,
+                "status": 1
+            }
+        });
+        assert!(!apply_cloud_status_payload(
+            &mut t,
+            &idle_printer_record,
+            Some("k3-123")
+        ));
+        assert_eq!(t.state, PrinterState::Idle);
+        assert_eq!(t.filename, None);
     }
 }

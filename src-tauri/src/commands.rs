@@ -203,11 +203,15 @@ pub async fn join_group(
 
     *state.cipher.write().await = Some(cipher);
     *state.active_group.write().await = Some(group.clone());
+    state.try_decrypt_and_apply_group_token(&group).await;
 
     state
         .refresh_groups_and_cache()
         .await
         .map_err(|e| e.to_string())?;
+    if !state.settings.read().await.use_mock_printer {
+        state.restart_printer_monitor(app.clone()).await;
+    }
     let snap = state.snapshot().await;
     let _ = app.emit("state:updated", &snap);
     Ok(snap)
@@ -1016,11 +1020,11 @@ pub async fn fetch_cloud_printers(
 ) -> Result<Vec<AnycubicPrinterSummary>, String> {
     let client = state.build_cloud_client().await.map_err(|e| e.to_string())?;
     let (printers, _) = tokio::time::timeout(
-        std::time::Duration::from_secs(14),
+        std::time::Duration::from_secs(20),
         client.fetch_printers(),
     )
     .await
-    .map_err(|_| "Timeout Anycubic Cloud (14s): riprova tra poco.".to_string())?
+    .map_err(|_| "Timeout Anycubic Cloud (20s): riprova tra poco.".to_string())?
     .map_err(|e| e.to_string())?;
     *state.cloud_printers.write().await = printers.clone();
     Ok(printers)
@@ -1033,12 +1037,12 @@ pub async fn test_anycubic_cloud_connection(
 ) -> Result<CloudDiagnosticReport, String> {
     let client = state.build_cloud_client().await.map_err(|e| e.to_string())?;
     let report = tokio::time::timeout(
-        std::time::Duration::from_secs(14),
+        std::time::Duration::from_secs(20),
         client.test_connection(),
     )
     .await
-    .map_err(|_| "Timeout connessione Anycubic Cloud (14s): controlla rete o token.".to_string())?;
-    if !report.printers.is_empty() {
+    .map_err(|_| "Timeout connessione Anycubic Cloud (20s): controlla rete o token.".to_string())?;
+    if report.ok && !report.printers.is_empty() {
         *state.cloud_printers.write().await = report.printers.clone();
         if let Some(group) = state.active_group.read().await.clone() {
             let selected = group.selected_printer_id.as_deref();
@@ -1070,11 +1074,11 @@ pub async fn sync_ace_pro_now(
         .ok_or_else(|| "Nessun gruppo attivo".to_string())?;
     let client = state.build_cloud_client().await.map_err(|e| e.to_string())?;
     let (telemetry, printers, _) = tokio::time::timeout(
-        std::time::Duration::from_secs(14),
+        std::time::Duration::from_secs(20),
         client.poll_once(),
     )
     .await
-    .map_err(|_| "Timeout Anycubic Cloud (14s): riprova.".to_string())?
+    .map_err(|_| "Timeout Anycubic Cloud (20s): riprova.".to_string())?
     .map_err(|e| e.to_string())?;
     *state.cloud_printers.write().await = printers;
 

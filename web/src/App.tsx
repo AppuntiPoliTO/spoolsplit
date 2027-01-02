@@ -279,6 +279,11 @@ export function App() {
       )
       .on(
         "postgres_changes",
+        { event: "*", schema: "public", table: "group_members", filter: `group_id=eq.${gid}` },
+        () => loadGroupData(gid),
+      )
+      .on(
+        "postgres_changes",
         { event: "*", schema: "public", table: "spools", filter: `group_id=eq.${gid}` },
         () => loadGroupData(gid),
       )

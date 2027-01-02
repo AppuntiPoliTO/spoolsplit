@@ -118,8 +118,8 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
       }
       const report = await withTimeout(
         api.testAnycubicCloudConnection(),
-        20000,
-        "Timeout connessione Anycubic Cloud (20s).",
+        25000,
+        "Timeout connessione Anycubic Cloud (25s).",
       );
       setDiagReport(report);
       setCloudNotice(report.summary);
@@ -138,7 +138,7 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
     try {
       const list = await withTimeout(
         api.fetchCloudPrinters(),
-        20000,
+        25000,
         "Timeout aggiornamento elenco stampanti.",
       );
       onUpdated({ ...snapshot, cloud_printers: list });

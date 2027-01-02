@@ -414,7 +414,15 @@ impl AppState {
     }
 
     pub async fn build_cloud_client(&self) -> Result<AnycubicCloudClient> {
-        let token_secret = self.anycubic_token.read().await.clone();
+        let mut token_secret = self.anycubic_token.read().await.clone();
+        if token_secret.is_none() {
+            if let Some(group) = self.active_group.read().await.clone() {
+                if group.encrypted_anycubic_token.is_some() && self.cipher.read().await.is_some() {
+                    let _ = self.decrypt_group_token_without_restart(&group).await;
+                    token_secret = self.anycubic_token.read().await.clone();
+                }
+            }
+        }
         let selected_printer_id = self
             .active_group
             .read()
@@ -578,32 +586,47 @@ impl AppState {
         Ok(())
     }
 
-    pub async fn try_decrypt_and_apply_group_token(&self, group: &GroupRecord) {
+    async fn decrypt_group_token_without_restart(&self, group: &GroupRecord) -> bool {
         let (Some(enc), Some(nonce)) = (
             group.encrypted_anycubic_token.as_ref(),
             group.anycubic_token_nonce.as_ref(),
         ) else {
-            return;
+            return false;
         };
         let Some(cipher) = self.cipher.read().await.clone() else {
-            return;
+            return false;
         };
         let aad = format!("{}:anycubic_token", group.id);
         let blob = crate::core::crypto::EncryptedBlob {
             ciphertext_b64: enc.clone(),
             nonce_b64: nonce.clone(),
         };
-        if let Ok(secret) = cipher.decrypt_json::<AnycubicTokenSecret>(&blob, aad.as_bytes()) {
-            let changed = self.anycubic_token.read().await.as_ref() != Some(&secret);
-            if changed {
-                *self.anycubic_token.write().await = Some(secret.clone());
-                if let Err(err) = CredentialStore::save_anycubic_token_secret(&secret) {
-                    error!("Salvataggio token Anycubic condiviso fallito: {err}");
-                }
-                if let Some(app) = self.app_handle_slot.read().await.clone() {
-                    if !self.settings.read().await.use_mock_printer {
-                        self.restart_printer_monitor(app).await;
+        match cipher.decrypt_json::<AnycubicTokenSecret>(&blob, aad.as_bytes()) {
+            Ok(secret) => {
+                let changed = self.anycubic_token.read().await.as_ref() != Some(&secret);
+                if changed {
+                    *self.anycubic_token.write().await = Some(secret.clone());
+                    if let Err(err) = CredentialStore::save_anycubic_token_secret(&secret) {
+                        error!("Salvataggio token Anycubic condiviso fallito: {err}");
                     }
+                }
+                changed
+            }
+            Err(err) => {
+                warn!(
+                    "Impossibile decifrare il token Anycubic condiviso del gruppo {}: {err}",
+                    group.id
+                );
+                false
+            }
+        }
+    }
+
+    pub async fn try_decrypt_and_apply_group_token(&self, group: &GroupRecord) {
+        if self.decrypt_group_token_without_restart(group).await {
+            if let Some(app) = self.app_handle_slot.read().await.clone() {
+                if !self.settings.read().await.use_mock_printer {
+                    self.restart_printer_monitor(app).await;
                 }
             }
         }
@@ -1049,7 +1072,7 @@ impl AppState {
     }
 
     pub async fn maybe_reconcile_ace_from_telemetry(&self, app: &AppHandle, curr: &PrinterTelemetry) {
-        if curr.is_mock || curr.token_expired {
+        if curr.is_mock || curr.token_expired || curr.last_error.is_some() {
             return;
         }
         let Some(group) = self.active_group.read().await.clone() else {
