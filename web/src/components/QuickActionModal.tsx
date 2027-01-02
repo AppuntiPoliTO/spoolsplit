@@ -62,6 +62,7 @@ export function QuickActionModal({
   onDone,
 }: QuickActionModalProps) {
   const sheetRef = useRef<HTMLDivElement>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
   const [tab, setTab] = useState<WebSpoolActionTab>(initialTab);
 
   // Metadata
@@ -93,6 +94,25 @@ export function QuickActionModal({
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    previousFocusRef.current = document.activeElement as HTMLElement | null;
+    const focusTimer = setTimeout(() => {
+      sheetRef.current?.focus();
+    }, 0);
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape" && !busy) {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      clearTimeout(focusTimer);
+      window.removeEventListener("keydown", onKeyDown);
+      previousFocusRef.current?.focus();
+    };
+  }, [open, busy, onClose]);
 
   const partner = members.find((m) => m.user_id !== myUserId);
   const partnerName = partner?.display_name ?? "Amico";
@@ -672,19 +692,34 @@ export function QuickActionModal({
   const isEditingExisting = initialSpool !== null && tab !== "new_spool";
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/75 flex items-end sm:items-center justify-center p-0 sm:p-4">
+    <div
+      className="fixed inset-0 z-50 bg-black/75 flex items-end sm:items-center justify-center p-0 sm:p-4"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !busy) onClose();
+      }}
+    >
       <div
         ref={sheetRef}
-        className="w-full sm:max-w-lg max-h-[92vh] overflow-y-auto rounded-t-2xl sm:rounded-2xl border border-[#2E2A26] bg-[#181614] p-4 space-y-3.5 pb-safe"
+        role="dialog"
+        aria-modal="true"
+        aria-label={isEditingExisting ? "Gestione bobina" : "Nuova bobina o rettifica"}
+        tabIndex={-1}
+        className="w-full sm:max-w-lg max-h-[92vh] overflow-y-auto rounded-t-2xl sm:rounded-2xl border border-[#2E2A26] bg-[#181614] p-4 space-y-3.5 pb-safe focus:outline-none"
       >
         <div className="flex items-center justify-between gap-2">
-          <div className="inline-flex flex-wrap rounded-xl bg-[#0C0B0A] p-0.5 border border-[#2E2A26]">
+          <div
+            role="tablist"
+            aria-label="Azioni bobina"
+            className="inline-flex flex-wrap rounded-xl bg-[#0C0B0A] p-0.5 border border-[#2E2A26]"
+          >
             {isEditingExisting ? (
               <>
                 <button
                   type="button"
+                  role="tab"
+                  aria-selected={tab === "calibrate"}
                   onClick={() => setTab("calibrate")}
-                  className={`tactile-btn inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer ${
+                  className={`tactile-btn inline-flex items-center gap-1 px-2.5 min-h-[44px] sm:min-h-0 py-1.5 rounded-lg text-xs font-medium cursor-pointer ${
                     tab === "calibrate"
                       ? "bg-[#FF5C1B] text-[#11100F] font-semibold"
                       : "text-[#A8A095]"
@@ -694,8 +729,10 @@ export function QuickActionModal({
                 </button>
                 <button
                   type="button"
+                  role="tab"
+                  aria-selected={tab === "edit"}
                   onClick={() => setTab("edit")}
-                  className={`tactile-btn inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer ${
+                  className={`tactile-btn inline-flex items-center gap-1 px-2.5 min-h-[44px] sm:min-h-0 py-1.5 rounded-lg text-xs font-medium cursor-pointer ${
                     tab === "edit"
                       ? "bg-[#FF5C1B] text-[#11100F] font-semibold"
                       : "text-[#A8A095]"
@@ -705,8 +742,10 @@ export function QuickActionModal({
                 </button>
                 <button
                   type="button"
+                  role="tab"
+                  aria-selected={tab === "adjust"}
                   onClick={() => setTab("adjust")}
-                  className={`tactile-btn inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer ${
+                  className={`tactile-btn inline-flex items-center gap-1 px-2.5 min-h-[44px] sm:min-h-0 py-1.5 rounded-lg text-xs font-medium cursor-pointer ${
                     tab === "adjust"
                       ? "bg-[#FF5C1B] text-[#11100F] font-semibold"
                       : "text-[#A8A095]"
@@ -719,8 +758,10 @@ export function QuickActionModal({
               <>
                 <button
                   type="button"
+                  role="tab"
+                  aria-selected={tab === "new_spool"}
                   onClick={() => setTab("new_spool")}
-                  className={`tactile-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer ${
+                  className={`tactile-btn inline-flex items-center gap-1.5 px-3 min-h-[44px] sm:min-h-0 py-1.5 rounded-lg text-xs font-medium cursor-pointer ${
                     tab === "new_spool"
                       ? "bg-[#FF5C1B] text-[#11100F] font-semibold"
                       : "text-[#A8A095]"
@@ -730,8 +771,10 @@ export function QuickActionModal({
                 </button>
                 <button
                   type="button"
+                  role="tab"
+                  aria-selected={tab === "adjust"}
                   onClick={() => setTab("adjust")}
-                  className={`tactile-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer ${
+                  className={`tactile-btn inline-flex items-center gap-1.5 px-3 min-h-[44px] sm:min-h-0 py-1.5 rounded-lg text-xs font-medium cursor-pointer ${
                     tab === "adjust"
                       ? "bg-[#FF5C1B] text-[#11100F] font-semibold"
                       : "text-[#A8A095]"
@@ -744,8 +787,9 @@ export function QuickActionModal({
           </div>
           <button
             type="button"
+            disabled={busy}
             onClick={onClose}
-            className="tactile-btn p-1.5 rounded-lg text-[#A8A095] hover:text-[#F3EFEA] cursor-pointer"
+            className="tactile-btn min-h-[44px] min-w-[44px] sm:min-h-0 sm:min-w-0 inline-flex items-center justify-center p-1.5 rounded-lg text-[#A8A095] hover:text-[#F3EFEA] disabled:opacity-50 cursor-pointer"
             aria-label="Chiudi"
           >
             <X className="w-4 h-4" />
@@ -1017,7 +1061,10 @@ export function QuickActionModal({
         )}
 
         {error && (
-          <p className="rounded-xl border border-[#F04438]/40 bg-[#F04438]/10 p-2.5 text-xs text-[#FECACA]">
+          <p
+            role="alert"
+            className="rounded-xl border border-[#F04438]/40 bg-[#F04438]/10 p-2.5 text-xs text-[#FECACA]"
+          >
             {error}
           </p>
         )}

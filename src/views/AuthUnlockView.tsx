@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { AlertCircle, KeyRound, Lock, ShieldCheck, UserPlus, Users } from "lucide-react";
+import { AlertCircle, Eye, EyeOff, KeyRound, Lock, ShieldCheck, UserPlus, Users } from "lucide-react";
 import type { BootstrapSnapshot } from "../types";
 import { api } from "../lib/tauri";
 
@@ -23,6 +23,8 @@ export function AuthUnlockView({ snapshot, onUpdated }: AuthUnlockViewProps) {
   const [displayName, setDisplayName] = useState("");
   const [inviteCode, setInviteCode] = useState("");
   const [passphrase, setPassphrase] = useState("");
+  const [confirmPassphrase, setConfirmPassphrase] = useState("");
+  const [showPassphrase, setShowPassphrase] = useState(false);
   const [rememberKey, setRememberKey] = useState(snapshot.settings.remember_group_key);
 
   const [busy, setBusy] = useState(false);
@@ -85,6 +87,9 @@ export function AuthUnlockView({ snapshot, onUpdated }: AuthUnlockViewProps) {
         const snap = await api.unlockGroup(gid, passphrase, rememberKey);
         onUpdated(snap);
       } else if (groupMode === "create") {
+        if (passphrase !== confirmPassphrase) {
+          throw new Error("Le due passphrase non coincidono.");
+        }
         const snap = await api.createGroup(groupName, displayName, passphrase, rememberKey);
         onUpdated(snap);
       } else {
@@ -119,7 +124,10 @@ export function AuthUnlockView({ snapshot, onUpdated }: AuthUnlockViewProps) {
       </div>
 
       {!isSignedIn && snapshot.last_auth_error && (
-        <div className="rounded-xl border border-[#F04438]/50 bg-[#F04438]/10 p-3 text-xs text-[#FECACA] flex items-start gap-2">
+        <div
+          role="alert"
+          className="rounded-xl border border-[#F04438]/50 bg-[#F04438]/10 p-3 text-xs text-[#FECACA] flex items-start gap-2"
+        >
           <AlertCircle className="w-4 h-4 text-[#F04438] shrink-0 mt-0.5" />
           <span>{snapshot.last_auth_error}</span>
         </div>
@@ -130,9 +138,15 @@ export function AuthUnlockView({ snapshot, onUpdated }: AuthUnlockViewProps) {
           onSubmit={handleAuthSubmit}
           className="rounded-2xl border border-[#2E2A26] bg-[#181614] p-4 space-y-3.5"
         >
-          <div className="grid grid-cols-2 rounded-xl bg-[#0C0B0A] p-0.5 border border-[#2E2A26]">
+          <div
+            role="tablist"
+            aria-label="Modalità accesso"
+            className="grid grid-cols-2 rounded-xl bg-[#0C0B0A] p-0.5 border border-[#2E2A26]"
+          >
             <button
               type="button"
+              role="tab"
+              aria-selected={authMode === "signin"}
               onClick={() => setAuthMode("signin")}
               className={`tactile-btn py-1.5 text-xs font-medium rounded-lg cursor-pointer ${
                 authMode === "signin"
@@ -144,6 +158,8 @@ export function AuthUnlockView({ snapshot, onUpdated }: AuthUnlockViewProps) {
             </button>
             <button
               type="button"
+              role="tab"
+              aria-selected={authMode === "signup"}
               onClick={() => setAuthMode("signup")}
               className={`tactile-btn py-1.5 text-xs font-medium rounded-lg cursor-pointer ${
                 authMode === "signup"
@@ -327,16 +343,46 @@ export function AuthUnlockView({ snapshot, onUpdated }: AuthUnlockViewProps) {
               <KeyRound className="w-3.5 h-3.5 text-[#FF5C1B]" />
               Passphrase condivisa E2E
             </span>
-            <input
-              type="password"
-              required
-              minLength={4}
-              value={passphrase}
-              onChange={(e) => setPassphrase(e.target.value)}
-              placeholder="Passphrase segreta scelta tra voi due"
-              className="w-full rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-3 py-2 text-sm text-[#F3EFEA]"
-            />
+            <div className="flex gap-2">
+              <input
+                type={showPassphrase ? "text" : "password"}
+                required
+                minLength={4}
+                value={passphrase}
+                onChange={(e) => setPassphrase(e.target.value)}
+                placeholder="Passphrase segreta scelta tra voi due"
+                className="flex-1 rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-3 py-2 text-sm text-[#F3EFEA]"
+              />
+              <button
+                type="button"
+                onClick={() => setShowPassphrase((v) => !v)}
+                className="tactile-btn px-2.5 py-2 rounded-xl bg-[#1E1B18] hover:bg-[#26221E] border border-[#2E2A26] text-[#E6DFD6] cursor-pointer"
+                aria-label="Mostra o nascondi passphrase"
+              >
+                {showPassphrase ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
           </label>
+
+          {groupMode === "create" && (
+            <div className="space-y-1.5">
+              <label className="block space-y-1">
+                <span className="text-xs text-[#A8A095]">Conferma passphrase</span>
+                <input
+                  type={showPassphrase ? "text" : "password"}
+                  required
+                  minLength={4}
+                  value={confirmPassphrase}
+                  onChange={(e) => setConfirmPassphrase(e.target.value)}
+                  placeholder="Ripeti esattamente la passphrase"
+                  className="w-full rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-3 py-2 text-sm text-[#F3EFEA]"
+                />
+              </label>
+              <p className="text-[11px] text-[#A8A095]">
+                Conservatela entrambi: senza questa frase i log cifrati non sono recuperabili.
+              </p>
+            </div>
+          )}
 
           <label className="flex items-center gap-2 text-xs text-[#A8A095] cursor-pointer">
             <input
@@ -365,12 +411,19 @@ export function AuthUnlockView({ snapshot, onUpdated }: AuthUnlockViewProps) {
       )}
 
       {error && (
-        <div className="rounded-xl border border-[#F04438]/40 bg-[#F04438]/10 p-3 text-xs text-[#FCA5A5]">
+        <div
+          role="alert"
+          className="rounded-xl border border-[#F04438]/40 bg-[#F04438]/10 p-3 text-xs text-[#FECACA]"
+        >
           {error}
         </div>
       )}
       {info && (
-        <div className="rounded-xl border border-[#34D399]/40 bg-[#34D399]/10 p-3 text-xs text-[#6EE7B7]">
+        <div
+          role="status"
+          aria-live="polite"
+          className="rounded-xl border border-[#34D399]/40 bg-[#34D399]/10 p-3 text-xs text-[#6EE7B7]"
+        >
           {info}
         </div>
       )}

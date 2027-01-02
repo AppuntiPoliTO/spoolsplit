@@ -300,6 +300,7 @@ export function SpoolCard({
         ) : (
           <div className="flex items-center gap-1.5">
             <select
+              aria-label={`Seleziona slot ACE Pro per ${spool.name}`}
               value={mountTarget}
               onChange={(e) => setMountTarget(e.target.value)}
               className="rounded-lg bg-[#0C0B0A] border border-[#2E2A26] px-2 py-1 font-mono text-xs text-[#F3EFEA]"

@@ -12,6 +12,7 @@ import {
   RotateCcw,
   Scale,
   Trash2,
+  X,
 } from "lucide-react";
 import type { BootstrapSnapshot, Spool } from "../types";
 import { api } from "../lib/tauri";
@@ -36,8 +37,11 @@ export function DashboardView({ snapshot, onUpdated }: DashboardViewProps) {
   const [gcodePath, setGcodePath] = useState("");
   const [showGcodeInput, setShowGcodeInput] = useState(false);
   const [showArchived, setShowArchived] = useState(false);
+  const [settleModalOpen, setSettleModalOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const settleDialogRef = useRef<HTMLDivElement>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
 
   const myUserId = snapshot.session_user_id ?? "";
   const partnerName =
@@ -58,6 +62,23 @@ export function DashboardView({ snapshot, onUpdated }: DashboardViewProps) {
   useEffect(() => {
     staggerCards(gridRef.current, "[data-bench-bay]");
   }, [mountedSpools.length]);
+
+  useEffect(() => {
+    if (!settleModalOpen) return;
+    previousFocusRef.current = document.activeElement as HTMLElement | null;
+    const t = setTimeout(() => settleDialogRef.current?.focus(), 0);
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape" && !busy) {
+        setSettleModalOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      clearTimeout(t);
+      window.removeEventListener("keydown", onKeyDown);
+      previousFocusRef.current?.focus();
+    };
+  }, [settleModalOpen, busy]);
 
   const handleLoadGcode = async (e: FormEvent) => {
     e.preventDefault();
@@ -113,6 +134,7 @@ export function DashboardView({ snapshot, onUpdated }: DashboardViewProps) {
     setBusy(true);
     try {
       onUpdated(await api.settleFriendBalance(null));
+      setSettleModalOpen(false);
     } catch (e) {
       setErr(String(e));
     } finally {
@@ -149,7 +171,14 @@ export function DashboardView({ snapshot, onUpdated }: DashboardViewProps) {
           {snapshot.active_gcode_map && (
             <button
               type="button"
-              onClick={async () => onUpdated(await api.clearGcodeMap())}
+              onClick={async () => {
+                setErr(null);
+                try {
+                  onUpdated(await api.clearGcodeMap());
+                } catch (e) {
+                  setErr(String(e));
+                }
+              }}
               className="tactile-btn inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#181614] hover:bg-[#1E1B18] border border-[#2E2A26] text-xs font-medium text-[#FCA5A5] cursor-pointer"
               title="Rimuovi G-code attivo"
             >
@@ -236,7 +265,7 @@ export function DashboardView({ snapshot, onUpdated }: DashboardViewProps) {
           <button
             type="button"
             disabled={busy}
-            onClick={handleSettleBalance}
+            onClick={() => setSettleModalOpen(true)}
             className="tactile-btn px-3 py-1.5 rounded-lg bg-[#F04438] hover:bg-[#DC2626] disabled:opacity-50 text-white font-semibold shrink-0 cursor-pointer"
           >
             Compensa quota
@@ -245,7 +274,10 @@ export function DashboardView({ snapshot, onUpdated }: DashboardViewProps) {
       )}
 
       {err && (
-        <div className="rounded-lg border border-[#F04438]/40 bg-[#F04438]/10 p-2.5 text-xs text-[#FCA5A5]">
+        <div
+          role="alert"
+          className="rounded-lg border border-[#F04438]/40 bg-[#F04438]/10 p-2.5 text-xs text-[#FECACA]"
+        >
           {err}
         </div>
       )}
@@ -264,10 +296,20 @@ export function DashboardView({ snapshot, onUpdated }: DashboardViewProps) {
                   onOpenModal={openEditSpoolModal}
                   onQuickConfirmNew={handleQuickConfirmNew}
                   onMountSlot={async (spoolId, slot) => {
-                    onUpdated(await api.mountSpoolToAce(spoolId, slot));
+                    setErr(null);
+                    try {
+                      onUpdated(await api.mountSpoolToAce(spoolId, slot));
+                    } catch (e) {
+                      setErr(String(e));
+                    }
                   }}
                   onArchive={async (spoolId, archived) => {
-                    onUpdated(await api.archiveSpool(spoolId, archived));
+                    setErr(null);
+                    try {
+                      onUpdated(await api.archiveSpool(spoolId, archived));
+                    } catch (e) {
+                      setErr(String(e));
+                    }
                   }}
                 />
               </div>
@@ -282,7 +324,7 @@ export function DashboardView({ snapshot, onUpdated }: DashboardViewProps) {
             >
               <div className="flex items-center gap-2.5 text-[#A8A095]">
                 <div className="w-10 h-10 rounded-full border border-dashed border-[#37322D] bg-[#0C0B0A] flex items-center justify-center shrink-0">
-                  <Disc className="w-4 h-4 text-[#787168]" />
+                  <Disc className="w-4 h-4 text-[#908980]" />
                 </div>
                 <div>
                   <span className="font-mono font-semibold text-[#F3EFEA] block">
@@ -329,10 +371,20 @@ export function DashboardView({ snapshot, onUpdated }: DashboardViewProps) {
                 onOpenModal={openEditSpoolModal}
                 onQuickConfirmNew={handleQuickConfirmNew}
                 onMountSlot={async (spoolId, slot) => {
-                  onUpdated(await api.mountSpoolToAce(spoolId, slot));
+                  setErr(null);
+                  try {
+                    onUpdated(await api.mountSpoolToAce(spoolId, slot));
+                  } catch (e) {
+                    setErr(String(e));
+                  }
                 }}
                 onArchive={async (spoolId, archived) => {
-                  onUpdated(await api.archiveSpool(spoolId, archived));
+                  setErr(null);
+                  try {
+                    onUpdated(await api.archiveSpool(spoolId, archived));
+                  } catch (e) {
+                    setErr(String(e));
+                  }
                 }}
               />
             ))}
@@ -384,7 +436,14 @@ export function DashboardView({ snapshot, onUpdated }: DashboardViewProps) {
                     </div>
                     <button
                       type="button"
-                      onClick={async () => onUpdated(await api.archiveSpool(spool.id, false))}
+                      onClick={async () => {
+                        setErr(null);
+                        try {
+                          onUpdated(await api.archiveSpool(spool.id, false));
+                        } catch (e) {
+                          setErr(String(e));
+                        }
+                      }}
                       className="tactile-btn inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#1E1B18] hover:bg-[#26221E] border border-[#2E2A26] text-[#E6DFD6] shrink-0 cursor-pointer"
                     >
                       <RotateCcw className="w-3 h-3 text-[#34D399]" />
@@ -396,6 +455,85 @@ export function DashboardView({ snapshot, onUpdated }: DashboardViewProps) {
             </div>
           )}
         </section>
+      )}
+
+      {settleModalOpen && hasFriendDebt && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !busy) setSettleModalOpen(false);
+          }}
+        >
+          <div
+            ref={settleDialogRef}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="settle-dialog-title"
+            tabIndex={-1}
+            className="w-full max-w-md rounded-2xl border border-[#2E2A26] bg-[#181614] p-4 space-y-3.5 text-xs focus:outline-none"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h3
+                id="settle-dialog-title"
+                className="text-sm font-semibold text-[#F3EFEA] flex items-center gap-2"
+              >
+                <Scale className="w-4 h-4 text-[#F04438]" />
+                Conferma compensazione quote
+              </h3>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setSettleModalOpen(false)}
+                className="tactile-btn p-1.5 rounded-lg text-[#A8A095] hover:text-[#F3EFEA] cursor-pointer"
+                aria-label="Chiudi"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-[#A8A095]">
+              Verranno registrati log cifrati di compensazione per riequilibrare le quote sforate:
+            </p>
+            <ul className="space-y-1.5 rounded-xl border border-[#2E2A26] bg-[#0C0B0A] p-3">
+              {friendBalance.per_spool_debts.map((d) => {
+                const debtorName =
+                  snapshot.group_members.find((m) => m.user_id === d.debtor_user_id)
+                    ?.display_name ?? "Membro";
+                const creditorName =
+                  snapshot.group_members.find((m) => m.user_id === d.creditor_user_id)
+                    ?.display_name ?? "Amico";
+                return (
+                  <li
+                    key={d.spool_id}
+                    className="flex items-center justify-between gap-2 font-mono tabular-nums"
+                  >
+                    <span className="text-[#E6DFD6] truncate">{d.spool_name}</span>
+                    <span className="text-[#FCA5A5] shrink-0">
+                      {debtorName} → {creditorName}: {d.amount_grams.toFixed(1)}g
+                    </span>
+                  </li>
+                );
+              })}
+            </ul>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setSettleModalOpen(false)}
+                className="tactile-btn flex-1 py-2 rounded-xl bg-[#0C0B0A] border border-[#2E2A26] text-[#E6DFD6] cursor-pointer"
+              >
+                Annulla
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={handleSettleBalance}
+                className="tactile-btn flex-1 py-2 rounded-xl bg-[#F04438] hover:bg-[#DC2626] disabled:opacity-50 text-white font-semibold cursor-pointer"
+              >
+                {busy ? "Registrazione..." : "Conferma compensazione"}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       <SpoolSetupModal

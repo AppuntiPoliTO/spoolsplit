@@ -204,7 +204,11 @@ export function HistoryView({
               Non salvare
             </label>
           </div>
-          {unlockErr && <p className="text-xs text-[#FCA5A5]">{unlockErr}</p>}
+          {unlockErr && (
+            <p role="alert" className="text-xs text-[#FCA5A5]">
+              {unlockErr}
+            </p>
+          )}
         </form>
       ) : (
         <div className="flex items-center justify-between rounded-xl border border-[#34D399]/35 bg-[#34D399]/10 px-3 py-2 text-xs">
@@ -295,7 +299,7 @@ export function HistoryView({
 
                 {dec?.error && <p className="text-[11px] text-[#E0A44B]">{dec.error}</p>}
 
-                <div className="flex items-center justify-between text-[11px] text-[#787168]">
+                <div className="flex items-center justify-between text-[11px] text-[#908980]">
                   <span>{new Date(row.created_at).toLocaleString("it-IT")}</span>
                   {dec?.payload?.notes && <span>{dec.payload.notes}</span>}
                 </div>

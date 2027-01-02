@@ -153,7 +153,7 @@ export function SpoolCard({
         <button
           type="button"
           onClick={() => onOpenModal(spool, spool.needs_setup ? "calibrate" : "edit")}
-          className="tactile-btn p-1.5 rounded-lg bg-[#11100F] hover:bg-[#2A2521] border border-[#2E2A26] text-[#A8A095] hover:text-[#F3EFEA] shrink-0 cursor-pointer"
+          className="tactile-btn min-h-[44px] min-w-[44px] sm:min-h-0 sm:min-w-0 inline-flex items-center justify-center p-1.5 rounded-lg bg-[#11100F] hover:bg-[#2A2521] border border-[#2E2A26] text-[#A8A095] hover:text-[#F3EFEA] shrink-0 cursor-pointer"
           title="Calibra, modifica o rettifica grammi"
           aria-label={`Modifica ${spool.name}`}
         >
@@ -321,7 +321,7 @@ export function SpoolCard({
                 setBusy(false);
               }
             }}
-            className="tactile-btn inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-[#11100F] hover:bg-[#26221E] border border-[#2E2A26] text-[#E6DFD6] disabled:opacity-50 cursor-pointer"
+            className="tactile-btn min-h-[44px] sm:min-h-0 inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-[#11100F] hover:bg-[#26221E] border border-[#2E2A26] text-[#E6DFD6] disabled:opacity-50 cursor-pointer"
           >
             <PackageOpen className="w-3.5 h-3.5 text-[#5BC0EB]" />
             Togli → Scaffale
@@ -329,9 +329,10 @@ export function SpoolCard({
         ) : (
           <div className="flex items-center gap-1.5">
             <select
+              aria-label={`Seleziona slot ACE Pro per ${spool.name}`}
               value={mountTarget}
               onChange={(e) => setMountTarget(e.target.value)}
-              className="rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-2 py-1.5 font-mono text-xs text-[#F3EFEA]"
+              className="min-h-[44px] sm:min-h-0 rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-2 py-1.5 font-mono text-xs text-[#F3EFEA]"
             >
               <option value="1">ACE #1</option>
               <option value="2">ACE #2</option>
@@ -349,7 +350,7 @@ export function SpoolCard({
                   setBusy(false);
                 }
               }}
-              className="tactile-btn inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-[#FF5C1B] hover:bg-[#E54D10] text-[#11100F] font-semibold disabled:opacity-50 cursor-pointer"
+              className="tactile-btn min-h-[44px] sm:min-h-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-[#FF5C1B] hover:bg-[#E54D10] text-[#11100F] font-semibold disabled:opacity-50 cursor-pointer"
             >
               <ArrowUpFromLine className="w-3.5 h-3.5" />
               Rimonta
@@ -361,7 +362,7 @@ export function SpoolCard({
           type="button"
           disabled={busy}
           onClick={handleArchiveClick}
-          className={`tactile-btn inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border cursor-pointer ${
+          className={`tactile-btn min-h-[44px] sm:min-h-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border cursor-pointer ${
             confirmArchive
               ? "bg-[#F04438] border-[#F04438] text-white font-semibold"
               : "border-transparent text-[#A8A095] hover:text-[#FCA5A5] hover:bg-[#F04438]/10"

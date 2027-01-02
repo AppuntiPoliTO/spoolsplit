@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Plus, Scale, SlidersHorizontal, Wrench, X } from "lucide-react";
 import type { BootstrapSnapshot, GroupMemberRecord, Spool } from "../types";
 import { api } from "../lib/tauri";
@@ -68,9 +68,30 @@ export function SpoolSetupModal({
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
 
   const partner = members.find((m) => m.user_id !== myUserId);
   const partnerName = partner?.display_name ?? "Amico";
+
+  useEffect(() => {
+    if (!open) return;
+    previousFocusRef.current = document.activeElement as HTMLElement | null;
+    const focusTimer = setTimeout(() => {
+      dialogRef.current?.focus();
+    }, 0);
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape" && !busy) {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      clearTimeout(focusTimer);
+      window.removeEventListener("keydown", onKeyDown);
+      previousFocusRef.current?.focus();
+    };
+  }, [open, busy, onClose]);
 
   useEffect(() => {
     if (!open) return;
@@ -488,8 +509,20 @@ export function SpoolSetupModal({
   );
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
-      <div className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-2xl border border-[#2E2A26] bg-[#181614] p-4 space-y-3.5 text-xs">
+    <div
+      className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !busy) onClose();
+      }}
+    >
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label={isNew ? "Nuova bobina condivisa" : "Gestione bobina"}
+        tabIndex={-1}
+        className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-2xl border border-[#2E2A26] bg-[#181614] p-4 space-y-3.5 text-xs focus:outline-none"
+      >
         <div className="flex items-center justify-between gap-2">
           {isNew ? (
             <span className="inline-flex items-center gap-2 text-sm font-semibold text-[#F3EFEA]">
@@ -497,9 +530,15 @@ export function SpoolSetupModal({
               Nuova bobina condivisa
             </span>
           ) : (
-            <div className="inline-flex rounded-xl bg-[#0C0B0A] p-0.5 border border-[#2E2A26]">
+            <div
+              role="tablist"
+              aria-label="Azioni bobina"
+              className="inline-flex rounded-xl bg-[#0C0B0A] p-0.5 border border-[#2E2A26]"
+            >
               <button
                 type="button"
+                role="tab"
+                aria-selected={tab === "calibrate"}
                 onClick={() => setTab("calibrate")}
                 className={`tactile-btn inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg font-medium cursor-pointer ${
                   tab === "calibrate"
@@ -511,6 +550,8 @@ export function SpoolSetupModal({
               </button>
               <button
                 type="button"
+                role="tab"
+                aria-selected={tab === "edit"}
                 onClick={() => setTab("edit")}
                 className={`tactile-btn inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg font-medium cursor-pointer ${
                   tab === "edit"
@@ -522,6 +563,8 @@ export function SpoolSetupModal({
               </button>
               <button
                 type="button"
+                role="tab"
+                aria-selected={tab === "adjust"}
                 onClick={() => setTab("adjust")}
                 className={`tactile-btn inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg font-medium cursor-pointer ${
                   tab === "adjust"
@@ -536,8 +579,9 @@ export function SpoolSetupModal({
 
           <button
             type="button"
+            disabled={busy}
             onClick={onClose}
-            className="tactile-btn p-1.5 rounded-lg text-[#A8A095] hover:text-[#F3EFEA] cursor-pointer"
+            className="tactile-btn p-1.5 rounded-lg text-[#A8A095] hover:text-[#F3EFEA] disabled:opacity-50 cursor-pointer"
             aria-label="Chiudi"
           >
             <X className="w-4 h-4" />
@@ -787,7 +831,10 @@ export function SpoolSetupModal({
         )}
 
         {error && (
-          <div className="rounded-xl border border-[#F04438]/40 bg-[#F04438]/10 p-2.5 text-xs text-[#FCA5A5]">
+          <div
+            role="alert"
+            className="rounded-xl border border-[#F04438]/40 bg-[#F04438]/10 p-2.5 text-xs text-[#FCA5A5]"
+          >
             {error}
           </div>
         )}

@@ -217,7 +217,11 @@ export function LivePrintCard({
           <strong className="text-[#F3EFEA]">{claimOwnerName}</strong>
         </div>
 
-        <div className="inline-flex rounded-xl bg-[#0C0B0A] p-0.5 border border-[#2E2A26]">
+        <div
+          role="group"
+          aria-label="Assegnazione stampa"
+          className="inline-flex rounded-xl bg-[#0C0B0A] p-0.5 border border-[#2E2A26]"
+        >
           {(
             [
               { id: "self_user", label: "Io" },
@@ -229,8 +233,9 @@ export function LivePrintCard({
               key={opt.id}
               type="button"
               disabled={busy}
+              aria-pressed={currentAssignment === opt.id}
               onClick={() => handleSelect(opt.id)}
-              className={`tactile-btn px-2.5 py-1.5 text-xs font-medium rounded-lg cursor-pointer disabled:opacity-50 ${
+              className={`tactile-btn min-h-[44px] sm:min-h-0 px-3 sm:px-2.5 py-1.5 text-xs font-medium rounded-lg cursor-pointer disabled:opacity-50 ${
                 currentAssignment === opt.id
                   ? "bg-[#FF5C1B] text-[#11100F] font-semibold"
                   : "text-[#A8A095] hover:text-[#F3EFEA]"

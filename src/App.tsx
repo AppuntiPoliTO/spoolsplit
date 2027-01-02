@@ -14,7 +14,9 @@ export function App() {
   const [snapshot, setSnapshot] = useState<BootstrapSnapshot | null>(null);
   const [tab, setTab] = useState<Tab>("spools");
   const [toast, setToast] = useState<string | null>(null);
+  const [actionErr, setActionErr] = useState<string | null>(null);
   const lastFocusSyncRef = useRef(0);
+  const toastTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     api.getBootstrapState().then(setSnapshot).catch(console.error);
@@ -29,13 +31,22 @@ export function App() {
       onFinalized: (msg) => {
         setToast(msg);
         api.getBootstrapState().then(setSnapshot).catch(console.error);
-        setTimeout(() => setToast(null), 5000);
+        if (toastTimerRef.current !== null) {
+          window.clearTimeout(toastTimerRef.current);
+        }
+        toastTimerRef.current = window.setTimeout(() => {
+          setToast(null);
+          toastTimerRef.current = null;
+        }, 5000);
       },
     }).then((fns) => {
       unlisteners = fns;
     });
 
     return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
       unlisteners.forEach((fn) => fn());
     };
   }, []);
@@ -132,9 +143,15 @@ export function App() {
           </div>
 
           {readyForDashboard && (
-            <nav className="inline-flex rounded-lg bg-[#0C0B0A] p-0.5 border border-[#2E2A26]">
+            <nav
+              role="tablist"
+              aria-label="Navigazione principale"
+              className="inline-flex rounded-lg bg-[#0C0B0A] p-0.5 border border-[#2E2A26]"
+            >
               <button
                 type="button"
+                role="tab"
+                aria-selected={tab === "spools"}
                 onClick={() => setTab("spools")}
                 className={`tactile-btn inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium cursor-pointer ${
                   tab === "spools"
@@ -146,6 +163,8 @@ export function App() {
               </button>
               <button
                 type="button"
+                role="tab"
+                aria-selected={tab === "logs"}
                 onClick={() => setTab("logs")}
                 className={`tactile-btn inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium cursor-pointer ${
                   tab === "logs"
@@ -157,6 +176,8 @@ export function App() {
               </button>
               <button
                 type="button"
+                role="tab"
+                aria-selected={tab === "settings"}
                 onClick={() => setTab("settings")}
                 className={`tactile-btn inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium cursor-pointer ${
                   tab === "settings"
@@ -173,13 +194,36 @@ export function App() {
 
       <main className="flex-1 p-4 max-w-3xl w-full mx-auto space-y-3.5">
         {toast && (
-          <div className="rounded-xl border border-[#34D399]/45 bg-[#34D399]/10 px-3.5 py-2 text-xs text-[#A7F3D0]">
+          <div
+            role="status"
+            aria-live="polite"
+            className="rounded-xl border border-[#34D399]/45 bg-[#34D399]/10 px-3.5 py-2 text-xs text-[#A7F3D0]"
+          >
             {toast}
           </div>
         )}
 
+        {actionErr && (
+          <div
+            role="alert"
+            className="rounded-xl border border-[#F04438]/45 bg-[#F04438]/12 px-3.5 py-2 text-xs text-[#FECACA] flex items-center justify-between gap-2"
+          >
+            <span>{actionErr}</span>
+            <button
+              type="button"
+              onClick={() => setActionErr(null)}
+              className="text-xs underline cursor-pointer shrink-0"
+            >
+              Chiudi
+            </button>
+          </div>
+        )}
+
         {readyForDashboard && snapshot.anycubic_token_expired && (
-          <div className="rounded-xl border border-[#F04438]/55 bg-[#F04438]/12 px-3.5 py-2.5 text-xs text-[#FECACA] flex items-center justify-between gap-2">
+          <div
+            role="alert"
+            className="rounded-xl border border-[#F04438]/55 bg-[#F04438]/12 px-3.5 py-2.5 text-xs text-[#FECACA] flex items-center justify-between gap-2"
+          >
             <span className="flex items-center gap-2">
               <AlertTriangle className="w-4 h-4 text-[#F04438] shrink-0" />
               <span>
@@ -204,7 +248,14 @@ export function App() {
               snapshot={snapshot}
               partnerName={partnerName}
               onUpdated={setSnapshot}
-              onChangeAssignment={async (a) => setSnapshot(await api.setPrintAssignment(a))}
+              onChangeAssignment={async (a) => {
+                setActionErr(null);
+                try {
+                  setSnapshot(await api.setPrintAssignment(a));
+                } catch (err) {
+                  setActionErr(`Errore cambio assegnazione: ${String(err)}`);
+                }
+              }}
             />
 
             {tab === "spools" && (

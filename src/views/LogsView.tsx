@@ -43,6 +43,7 @@ export function LogsView({ snapshot }: LogsViewProps) {
       {/* Filters */}
       <div className="grid grid-cols-3 gap-2 text-xs">
         <select
+          aria-label="Filtra per bobina"
           value={spoolFilter}
           onChange={(e) => setSpoolFilter(e.target.value)}
           className="rounded-xl bg-[#181614] border border-[#2E2A26] px-2.5 py-2 text-[#F3EFEA]"
@@ -56,6 +57,7 @@ export function LogsView({ snapshot }: LogsViewProps) {
         </select>
 
         <select
+          aria-label="Filtra per utente"
           value={userFilter}
           onChange={(e) => setUserFilter(e.target.value)}
           className="rounded-xl bg-[#181614] border border-[#2E2A26] px-2.5 py-2 text-[#F3EFEA]"
@@ -69,6 +71,7 @@ export function LogsView({ snapshot }: LogsViewProps) {
         </select>
 
         <select
+          aria-label="Filtra per esito"
           value={statusFilter}
           onChange={(e) => setStatusFilter(e.target.value)}
           className="rounded-xl bg-[#181614] border border-[#2E2A26] px-2.5 py-2 text-[#F3EFEA]"
@@ -130,7 +133,7 @@ export function LogsView({ snapshot }: LogsViewProps) {
                   </div>
                 )}
 
-                <div className="flex items-center justify-between text-[11px] text-[#787168]">
+                <div className="flex items-center justify-between text-[11px] text-[#908980]">
                   <span>{new Date(entry.created_at).toLocaleString("it-IT")}</span>
                   {entry.payload?.notes && <span>{entry.payload.notes}</span>}
                 </div>

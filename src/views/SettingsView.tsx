@@ -50,6 +50,8 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
   const [otherInviteCode, setOtherInviteCode] = useState("");
   const [otherDisplayName, setOtherDisplayName] = useState("");
   const [otherPassphrase, setOtherPassphrase] = useState("");
+  const [otherConfirmPassphrase, setOtherConfirmPassphrase] = useState("");
+  const [showOtherPass, setShowOtherPass] = useState(false);
   const [autostartBusy, setAutostartBusy] = useState(false);
 
   useEffect(() => {
@@ -188,6 +190,9 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
     setGroupBusy(true);
     setGroupNotice(null);
     try {
+      if (otherGroupMode === "create" && otherPassphrase !== otherConfirmPassphrase) {
+        throw new Error("Le due passphrase non coincidono.");
+      }
       const snap =
         otherGroupMode === "create"
           ? await api.createGroup(
@@ -207,6 +212,7 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
       setOtherInviteCode("");
       setOtherDisplayName("");
       setOtherPassphrase("");
+      setOtherConfirmPassphrase("");
       setShowOtherGroupForm(false);
       setGroupNotice("Gruppo attivato.");
     } catch (err) {
@@ -236,7 +242,17 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
             <button
               type="button"
               disabled={groupBusy}
-              onClick={async () => onUpdated(await api.lockGroup())}
+              onClick={async () => {
+                setGroupBusy(true);
+                setGroupNotice(null);
+                try {
+                  onUpdated(await api.lockGroup());
+                } catch (err) {
+                  setGroupNotice(`Errore blocco chiave: ${String(err)}`);
+                } finally {
+                  setGroupBusy(false);
+                }
+              }}
               className="tactile-btn inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#0C0B0A] hover:bg-[#1E1B18] border border-[#2E2A26] text-[#E6DFD6] cursor-pointer"
               title="Blocca la chiave E2EE su questo PC"
             >
@@ -246,7 +262,17 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
             <button
               type="button"
               disabled={groupBusy}
-              onClick={async () => onUpdated(await api.authSignOut())}
+              onClick={async () => {
+                setGroupBusy(true);
+                setGroupNotice(null);
+                try {
+                  onUpdated(await api.authSignOut());
+                } catch (err) {
+                  setGroupNotice(`Errore disconnessione: ${String(err)}`);
+                } finally {
+                  setGroupBusy(false);
+                }
+              }}
               className="tactile-btn inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#F04438]/12 hover:bg-[#F04438]/22 border border-[#F04438]/40 text-[#FCA5A5] cursor-pointer"
             >
               <LogOut className="w-3.5 h-3.5" />
@@ -386,25 +412,50 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
                 />
               )}
 
-              <div className="grid grid-cols-2 gap-2">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 <input
                   type="text"
                   required
+                  aria-label="Il tuo nome visibile"
                   placeholder="Tuo nome"
                   value={otherDisplayName}
                   onChange={(e) => setOtherDisplayName(e.target.value)}
                   className="rounded-lg bg-[#181614] border border-[#2E2A26] px-2.5 py-1.5 text-[#F3EFEA]"
                 />
+                <div className="flex gap-1.5">
+                  <input
+                    type={showOtherPass ? "text" : "password"}
+                    required
+                    minLength={4}
+                    aria-label="Passphrase E2E"
+                    placeholder="Passphrase E2E"
+                    value={otherPassphrase}
+                    onChange={(e) => setOtherPassphrase(e.target.value)}
+                    className="flex-1 rounded-lg bg-[#181614] border border-[#2E2A26] px-2.5 py-1.5 text-[#F3EFEA]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowOtherPass((v) => !v)}
+                    className="tactile-btn px-2 rounded-lg bg-[#181614] border border-[#2E2A26] text-[#E6DFD6] cursor-pointer"
+                    aria-label="Mostra o nascondi passphrase"
+                  >
+                    {showOtherPass ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                  </button>
+                </div>
+              </div>
+
+              {otherGroupMode === "create" && (
                 <input
-                  type="password"
+                  type={showOtherPass ? "text" : "password"}
                   required
                   minLength={4}
-                  placeholder="Passphrase E2E"
-                  value={otherPassphrase}
-                  onChange={(e) => setOtherPassphrase(e.target.value)}
-                  className="rounded-lg bg-[#181614] border border-[#2E2A26] px-2.5 py-1.5 text-[#F3EFEA]"
+                  aria-label="Conferma passphrase E2E"
+                  placeholder="Conferma passphrase E2E"
+                  value={otherConfirmPassphrase}
+                  onChange={(e) => setOtherConfirmPassphrase(e.target.value)}
+                  className="w-full rounded-lg bg-[#181614] border border-[#2E2A26] px-2.5 py-1.5 text-[#F3EFEA]"
                 />
-              </div>
+              )}
 
               <button
                 type="submit"
@@ -653,14 +704,53 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
         </code>
       </section>
 
-      {/* Slicer, Demo & Threshold Settings */}
+      {/* System (Instant Save) */}
+      <section className="rounded-2xl border border-[#2E2A26] bg-[#181614] p-4 space-y-2.5">
+        <div className="flex items-center justify-between">
+          <h2 className="text-sm font-semibold text-[#F3EFEA]">
+            Sistema (salvataggio immediato)
+          </h2>
+          <span className="text-[11px] font-mono text-[#34D399]">Attivo subito</span>
+        </div>
+        <label className="flex items-center justify-between gap-2 py-1 cursor-pointer">
+          <span className="text-[#E6DFD6]">
+            Avvia SpoolSplit in Tray all&apos;accesso di Windows (Autostart)
+          </span>
+          <input
+            type="checkbox"
+            disabled={autostartBusy}
+            checked={snapshot.autostart_enabled}
+            onChange={async (e) => {
+              setAutostartBusy(true);
+              setTestResult(null);
+              try {
+                onUpdated(await api.setAutostartEnabled(e.target.checked));
+              } catch (err) {
+                setTestResult(`Errore avvio automatico: ${String(err)}`);
+              } finally {
+                setAutostartBusy(false);
+              }
+            }}
+            className="accent-[#FF5C1B]"
+          />
+        </label>
+      </section>
+
+      {/* Slicer, Demo & Threshold Settings (Buffered form) */}
       <form
         onSubmit={handleSave}
         className="rounded-2xl border border-[#2E2A26] bg-[#181614] p-4 space-y-3"
       >
-        <h2 className="text-sm font-semibold text-[#F3EFEA]">
-          Slicer, Soglie & Modalità Demo
-        </h2>
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="text-sm font-semibold text-[#F3EFEA]">
+            Slicer, Soglie & Modalità Demo
+          </h2>
+          {JSON.stringify(form) !== JSON.stringify(snapshot.settings) && (
+            <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-[#E0A44B]/15 border border-[#E0A44B]/40 text-[#F2C374]">
+              Modifiche non salvate
+            </span>
+          )}
+        </div>
 
         <label className="flex items-center justify-between gap-2 py-1 cursor-pointer">
           <span className="text-[#E6DFD6]">Modalità Demo / Simulatore Kobra 3 (Mock)</span>
@@ -684,8 +774,13 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
             <button
               type="button"
               onClick={async () => {
-                const found = await api.detectSlicerPath();
-                if (found) setForm({ ...form, slicer_path: found });
+                try {
+                  const found = await api.detectSlicerPath();
+                  if (found) setForm({ ...form, slicer_path: found });
+                  else setTestResult("AnycubicSlicerNext.exe non trovato nei percorsi standard.");
+                } catch (err) {
+                  setTestResult(`Errore rilevamento Slicer: ${String(err)}`);
+                }
               }}
               className="tactile-btn px-3 py-2 rounded-xl bg-[#1E1B18] hover:bg-[#26221E] border border-[#2E2A26] text-[#E6DFD6] cursor-pointer"
             >
@@ -718,29 +813,6 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
           />
         </label>
 
-        <label className="flex items-center justify-between gap-2 py-1 cursor-pointer">
-          <span className="text-[#E6DFD6]">
-            Avvia SpoolSplit in Tray all&apos;accesso di Windows (Autostart)
-          </span>
-          <input
-            type="checkbox"
-            disabled={autostartBusy}
-            checked={snapshot.autostart_enabled}
-            onChange={async (e) => {
-              setAutostartBusy(true);
-              setTestResult(null);
-              try {
-                onUpdated(await api.setAutostartEnabled(e.target.checked));
-              } catch (err) {
-                setTestResult(`Errore avvio automatico: ${String(err)}`);
-              } finally {
-                setAutostartBusy(false);
-              }
-            }}
-            className="accent-[#FF5C1B]"
-          />
-        </label>
-
         <label className="block space-y-1">
           <span className="text-[#A8A095]">Soglia avviso bobina quasi finita (grammi)</span>
           <input
@@ -748,12 +820,13 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
             min={0}
             step={5}
             value={form.default_low_threshold_grams}
-            onChange={(e) =>
+            onChange={(e) => {
+              const parsed = e.target.value === "" ? 0 : Number(e.target.value);
               setForm({
                 ...form,
-                default_low_threshold_grams: Math.max(0, Number(e.target.value) || 50),
-              })
-            }
+                default_low_threshold_grams: Number.isFinite(parsed) ? Math.max(0, parsed) : 0,
+              });
+            }}
             className="w-32 rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-3 py-2 font-mono text-[#F3EFEA] tabular-nums"
           />
         </label>
@@ -768,7 +841,13 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
           </button>
           <button
             type="button"
-            onClick={() => api.launchSlicerNow()}
+            onClick={async () => {
+              try {
+                await api.launchSlicerNow();
+              } catch (err) {
+                setTestResult(`Errore avvio Slicer: ${String(err)}`);
+              }
+            }}
             className="tactile-btn inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-[#1E1B18] hover:bg-[#26221E] border border-[#2E2A26] text-[#F3EFEA] cursor-pointer"
           >
             <Play className="w-3.5 h-3.5 text-[#34D399]" /> Avvia Slicer
@@ -776,7 +855,11 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
         </div>
 
         {testResult && (
-          <p className="text-xs text-[#E6DFD6] bg-[#0C0B0A] border border-[#2E2A26] rounded-xl p-2.5">
+          <p
+            role="status"
+            aria-live="polite"
+            className="text-xs text-[#E6DFD6] bg-[#0C0B0A] border border-[#2E2A26] rounded-xl p-2.5"
+          >
             {testResult}
           </p>
         )}
@@ -794,21 +877,39 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
           <div className="flex flex-wrap gap-2">
             <button
               type="button"
-              onClick={async () => onUpdated(await api.mockStartSamplePrint(false))}
+              onClick={async () => {
+                try {
+                  onUpdated(await api.mockStartSamplePrint(false));
+                } catch (err) {
+                  setTestResult(`Errore simulazione: ${String(err)}`);
+                }
+              }}
               className="tactile-btn px-3 py-1.5 rounded-xl bg-[#FF5C1B] hover:bg-[#E54D10] text-[#11100F] font-semibold cursor-pointer"
             >
               Avvia stampa Demo (30g + 10g)
             </button>
             <button
               type="button"
-              onClick={async () => onUpdated(await api.mockStartSamplePrint(true))}
+              onClick={async () => {
+                try {
+                  onUpdated(await api.mockStartSamplePrint(true));
+                } catch (err) {
+                  setTestResult(`Errore simulazione: ${String(err)}`);
+                }
+              }}
               className="tactile-btn px-3 py-1.5 rounded-xl bg-[#F04438]/20 hover:bg-[#F04438]/30 border border-[#F04438]/40 text-[#FCA5A5] font-medium cursor-pointer"
             >
               Avvia stampa XL (65g + 15g)
             </button>
             <button
               type="button"
-              onClick={() => api.mockResetIdle()}
+              onClick={async () => {
+                try {
+                  await api.mockResetIdle();
+                } catch (err) {
+                  setTestResult(`Errore reset: ${String(err)}`);
+                }
+              }}
               className="tactile-btn px-3 py-1.5 rounded-xl bg-[#1E1B18] hover:bg-[#26221E] border border-[#2E2A26] text-[#E6DFD6] cursor-pointer"
             >
               Reset Idle

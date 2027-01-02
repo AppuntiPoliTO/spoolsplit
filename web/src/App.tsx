@@ -8,6 +8,8 @@ import {
   ChevronUp,
   Copy,
   Disc,
+  Eye,
+  EyeOff,
   History,
   Layers,
   Lock,
@@ -26,6 +28,7 @@ import { supabase } from "./lib/supabase";
 import {
   bytesToBase64,
   createKeyCanary,
+  decryptLogPayload,
   deriveGroupKey,
   encryptLogPayload,
   exportRawKeyB64,
@@ -89,15 +92,26 @@ export function App() {
   const [groupDrawerOpen, setGroupDrawerOpen] = useState(false);
   const [copiedInvite, setCopiedInvite] = useState(false);
   const [showArchived, setShowArchived] = useState(false);
+  const [settleModalOpen, setSettleModalOpen] = useState(false);
+  const [settlingBalance, setSettlingBalance] = useState(false);
+  const [settleErr, setSettleErr] = useState<string | null>(null);
+  const [settlePassphrase, setSettlePassphrase] = useState("");
+  const [settleRemember, setSettleRemember] = useState(true);
 
   const [onboardMode, setOnboardMode] = useState<"create" | "join">("create");
   const [groupNameInput, setGroupNameInput] = useState("Kobra 3 Condivisa");
   const [displayNameInput, setDisplayNameInput] = useState("");
   const [inviteCodeInput, setInviteCodeInput] = useState("");
   const [onboardPassphrase, setOnboardPassphrase] = useState("");
+  const [onboardConfirmPassphrase, setOnboardConfirmPassphrase] = useState("");
+  const [showOnboardPass, setShowOnboardPass] = useState(false);
   const [onboardRemember, setOnboardRemember] = useState(true);
   const [onboardBusy, setOnboardBusy] = useState(false);
   const [onboardErr, setOnboardErr] = useState<string | null>(null);
+
+  const groupDrawerRef = useRef<HTMLDivElement>(null);
+  const settleDialogRef = useRef<HTMLDivElement>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     supabase.auth.getSession().then(({ data }) => {
@@ -350,10 +364,46 @@ export function App() {
     }
   }, [activeGroup, session]);
 
+  useEffect(() => {
+    if (!groupDrawerOpen) return;
+    previousFocusRef.current = document.activeElement as HTMLElement | null;
+    const t = setTimeout(() => groupDrawerRef.current?.focus(), 0);
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape" && !onboardBusy) setGroupDrawerOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      clearTimeout(t);
+      window.removeEventListener("keydown", onKeyDown);
+      previousFocusRef.current?.focus();
+    };
+  }, [groupDrawerOpen, onboardBusy]);
+
+  useEffect(() => {
+    if (!settleModalOpen) return;
+    previousFocusRef.current = document.activeElement as HTMLElement | null;
+    setSettleErr(null);
+    setSettlePassphrase("");
+    const t = setTimeout(() => settleDialogRef.current?.focus(), 0);
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape" && !settlingBalance) setSettleModalOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      clearTimeout(t);
+      window.removeEventListener("keydown", onKeyDown);
+      previousFocusRef.current?.focus();
+    };
+  }, [settleModalOpen, settlingBalance]);
+
   const handleGroupOnboard = async (e: FormEvent) => {
     e.preventDefault();
     if (!session) return;
     setOnboardErr(null);
+    if (onboardMode === "create" && onboardPassphrase !== onboardConfirmPassphrase) {
+      setOnboardErr("Le due passphrase non coincidono.");
+      return;
+    }
     setOnboardBusy(true);
     try {
       let targetGroup: GroupRecord;
@@ -407,10 +457,11 @@ export function App() {
       }
 
       setOnboardPassphrase("");
+      setOnboardConfirmPassphrase("");
       setGroupDrawerOpen(false);
       await loadGroupsAndRestore(targetGroup.id);
     } catch (err) {
-      setOnboardErr(String(err));
+      setOnboardErr(err instanceof Error ? err.message : String(err));
     } finally {
       setOnboardBusy(false);
     }
@@ -456,6 +507,7 @@ export function App() {
 
   const handleUpdateClaim = async (assignment: PrintAssignment) => {
     if (!activeGroup) return;
+    setActionErr(null);
     const partnerUid = partner?.user_id ?? myUserId;
     const claimedUid = assignment === "partner_user" ? partnerUid : myUserId;
     const splitMode = assignment === "split5050" ? "shared_50_50" : "owner";
@@ -467,23 +519,33 @@ export function App() {
       p_claimed_by_user_id: claimedUid,
       p_split_mode: splitMode,
     });
-    if (!error && data) {
+    if (error) {
+      setActionErr(`Errore aggiornamento stampa: ${error.message}`);
+      return;
+    }
+    if (data) {
       setClaim(data as ActivePrintClaim);
     }
   };
 
   const handleMoveSlot = async (spoolId: string, newAceSlot: number | null) => {
     if (!activeGroup) return;
-    await supabase.rpc("move_spool_slot", {
+    setActionErr(null);
+    const { error } = await supabase.rpc("move_spool_slot", {
       p_spool_id: spoolId,
       p_new_ace_slot: newAceSlot,
     });
+    if (error) {
+      setActionErr(`Errore spostamento bobina: ${error.message}`);
+      return;
+    }
     await loadGroupData(activeGroup.id);
   };
 
   const handleArchiveSpool = async (spoolId: string, archived = true) => {
     if (!activeGroup) return;
-    await supabase
+    setActionErr(null);
+    const { error } = await supabase
       .from("spools")
       .update({
         archived,
@@ -491,6 +553,10 @@ export function App() {
         updated_at: new Date().toISOString(),
       })
       .eq("id", spoolId);
+    if (error) {
+      setActionErr(`Errore archiviazione bobina: ${error.message}`);
+      return;
+    }
     await loadGroupData(activeGroup.id);
   };
 
@@ -542,66 +608,112 @@ export function App() {
     await loadGroupData(activeGroup.id);
   };
 
-  const handleSettleBalance = async () => {
+  const handleSettleBalance = async (e?: FormEvent) => {
+    e?.preventDefault();
     if (!activeGroup || friendBalance.per_spool_debts.length === 0) return;
-    if (!groupKey) {
-      setTab("history");
-      setActionErr("Sblocca prima la chiave E2EE nello Storico per compensare le quote.");
-      return;
-    }
-    setActionErr(null);
-    for (const debt of friendBalance.per_spool_debts) {
-      const targetSpool = spools.find((s) => s.id === debt.spool_id);
-      const creditorRem = Number(
-        targetSpool?.spool_quotas.find((q) => q.user_id === debt.creditor_user_id)
-          ?.remaining_grams ?? 0,
-      );
-      if (creditorRem <= 0.01) continue;
-      const settleAmount = round2(Math.min(debt.amount_grams, creditorRem));
-      if (settleAmount <= 0.01) continue;
-
-      const debtorName =
-        members.find((m) => m.user_id === debt.debtor_user_id)?.display_name ?? "Membro";
-      const creditorName =
-        members.find((m) => m.user_id === debt.creditor_user_id)?.display_name ?? "Amico";
-      const payload: PrintLogPayload = {
-        filename: "Compensazione quota",
-        total_layers: 0,
-        stopped_at_layer: null,
-        slot_breakdown_grams: {},
-        expected_grams: 0,
-        actual_grams: 0,
-        saved_grams: 0,
-        assignment: "split5050",
-        stop_reason: "Compensazione saldo tra amici",
-        notes: `${debtorName} compensa ${settleAmount.toFixed(1)}g verso ${creditorName}`,
-      };
-      const { ciphertextB64, nonceB64 } = await encryptLogPayload(
-        groupKey,
-        payload,
-        activeGroup.id,
-        debt.spool_id,
-      );
-      const { error } = await supabase.rpc("record_print_usage", {
-        p_log_id: crypto.randomUUID(),
-        p_group_id: activeGroup.id,
-        p_spool_id: debt.spool_id,
-        p_status: "manual_adjustment",
-        p_grams_deducted: 0,
-        p_encrypted_payload: ciphertextB64,
-        p_nonce: nonceB64,
-        p_deductions: [
-          { user_id: debt.debtor_user_id, grams: -settleAmount },
-          { user_id: debt.creditor_user_id, grams: settleAmount },
-        ],
-        p_cloud_project_id: null,
-      });
-      if (error) {
-        setActionErr(error.message);
-        return;
+    setSettleErr(null);
+    setSettlingBalance(true);
+    try {
+      let activeKey = groupKey;
+      if (!activeKey) {
+        if (!settlePassphrase.trim()) {
+          throw new Error("Inserisci la passphrase condivisa per cifrare la compensazione.");
+        }
+        const derived = await deriveGroupKey(settlePassphrase, activeGroup.kdf_salt);
+        if (activeGroup.key_canary && activeGroup.key_canary_nonce) {
+          await verifyKeyCanary(
+            derived,
+            activeGroup.id,
+            activeGroup.key_canary,
+            activeGroup.key_canary_nonce,
+          );
+        } else {
+          if (logs.length > 0) {
+            const sample = logs[0];
+            try {
+              await decryptLogPayload(
+                derived,
+                sample.encrypted_payload,
+                sample.nonce,
+                sample.group_id,
+                sample.spool_id,
+              );
+            } catch {
+              throw new Error("Passphrase errata: impossibile sbloccare il gruppo.");
+            }
+          }
+          const canary = await createKeyCanary(derived, activeGroup.id);
+          const { error: canaryErr } = await supabase.rpc("set_group_key_canary", {
+            p_group_id: activeGroup.id,
+            p_canary: canary.ciphertextB64,
+            p_nonce: canary.nonceB64,
+          });
+          if (canaryErr) {
+            throw new Error(`Impossibile salvare verifica chiave: ${canaryErr.message}`);
+          }
+        }
+        await handleUnlockKey(derived, settleRemember ? "device" : "session");
+        activeKey = derived;
+        setSettlePassphrase("");
       }
+
+      for (const debt of friendBalance.per_spool_debts) {
+        const targetSpool = spools.find((s) => s.id === debt.spool_id);
+        const creditorRem = Number(
+          targetSpool?.spool_quotas.find((q) => q.user_id === debt.creditor_user_id)
+            ?.remaining_grams ?? 0,
+        );
+        if (creditorRem <= 0.01) continue;
+        const settleAmount = round2(Math.min(debt.amount_grams, creditorRem));
+        if (settleAmount <= 0.01) continue;
+
+        const debtorName =
+          members.find((m) => m.user_id === debt.debtor_user_id)?.display_name ?? "Membro";
+        const creditorName =
+          members.find((m) => m.user_id === debt.creditor_user_id)?.display_name ?? "Amico";
+        const payload: PrintLogPayload = {
+          filename: "Compensazione quota",
+          total_layers: 0,
+          stopped_at_layer: null,
+          slot_breakdown_grams: {},
+          expected_grams: 0,
+          actual_grams: 0,
+          saved_grams: 0,
+          assignment: "split5050",
+          stop_reason: "Compensazione saldo tra amici",
+          notes: `${debtorName} compensa ${settleAmount.toFixed(1)}g verso ${creditorName}`,
+        };
+        const { ciphertextB64, nonceB64 } = await encryptLogPayload(
+          activeKey,
+          payload,
+          activeGroup.id,
+          debt.spool_id,
+        );
+        const { error } = await supabase.rpc("record_print_usage", {
+          p_log_id: crypto.randomUUID(),
+          p_group_id: activeGroup.id,
+          p_spool_id: debt.spool_id,
+          p_status: "manual_adjustment",
+          p_grams_deducted: 0,
+          p_encrypted_payload: ciphertextB64,
+          p_nonce: nonceB64,
+          p_deductions: [
+            { user_id: debt.debtor_user_id, grams: -settleAmount },
+            { user_id: debt.creditor_user_id, grams: settleAmount },
+          ],
+          p_cloud_project_id: null,
+        });
+        if (error) {
+          throw new Error(error.message);
+        }
+      }
+      setSettleModalOpen(false);
+      await loadGroupData(activeGroup.id);
+    } catch (err) {
+      setSettleErr(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSettlingBalance(false);
     }
-    await loadGroupData(activeGroup.id);
   };
 
   const handleSelectGroup = async (gid: string) => {
@@ -633,11 +745,17 @@ export function App() {
         {compactTitle ?? "Configura il gruppo condiviso"}
       </h2>
 
-      <div className="grid grid-cols-2 rounded-xl bg-[#0C0B0A] p-0.5 border border-[#2E2A26]">
+      <div
+        role="tablist"
+        aria-label="Azione gruppo"
+        className="grid grid-cols-2 rounded-xl bg-[#0C0B0A] p-0.5 border border-[#2E2A26]"
+      >
         <button
           type="button"
+          role="tab"
+          aria-selected={onboardMode === "create"}
           onClick={() => setOnboardMode("create")}
-          className={`tactile-btn py-1.5 rounded-lg font-medium flex items-center justify-center gap-1 cursor-pointer ${
+          className={`tactile-btn min-h-[44px] sm:min-h-0 py-1.5 rounded-lg font-medium flex items-center justify-center gap-1 cursor-pointer ${
             onboardMode === "create"
               ? "bg-[#1E1B18] text-[#F3EFEA] border border-[#433D37]"
               : "text-[#A8A095] border border-transparent"
@@ -647,8 +765,10 @@ export function App() {
         </button>
         <button
           type="button"
+          role="tab"
+          aria-selected={onboardMode === "join"}
           onClick={() => setOnboardMode("join")}
-          className={`tactile-btn py-1.5 rounded-lg font-medium flex items-center justify-center gap-1 cursor-pointer ${
+          className={`tactile-btn min-h-[44px] sm:min-h-0 py-1.5 rounded-lg font-medium flex items-center justify-center gap-1 cursor-pointer ${
             onboardMode === "join"
               ? "bg-[#1E1B18] text-[#F3EFEA] border border-[#433D37]"
               : "text-[#A8A095] border border-transparent"
@@ -697,16 +817,46 @@ export function App() {
 
       <label className="block space-y-1">
         <span className="text-[#A8A095]">Passphrase condivisa E2EE</span>
-        <input
-          type="password"
-          required
-          minLength={4}
-          value={onboardPassphrase}
-          onChange={(e) => setOnboardPassphrase(e.target.value)}
-          placeholder="Frase segreta scelta tra voi due"
-          className="w-full rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-3 py-2 text-[#F3EFEA]"
-        />
+        <div className="flex gap-1.5">
+          <input
+            type={showOnboardPass ? "text" : "password"}
+            required
+            minLength={4}
+            value={onboardPassphrase}
+            onChange={(e) => setOnboardPassphrase(e.target.value)}
+            placeholder="Frase segreta scelta tra voi due"
+            className="flex-1 rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-3 py-2 text-[#F3EFEA]"
+          />
+          <button
+            type="button"
+            onClick={() => setShowOnboardPass((v) => !v)}
+            className="tactile-btn min-h-[44px] min-w-[44px] sm:min-h-0 sm:min-w-0 inline-flex items-center justify-center px-2.5 rounded-xl bg-[#1E1B18] border border-[#2E2A26] text-[#E6DFD6] cursor-pointer"
+            aria-label="Mostra o nascondi passphrase"
+          >
+            {showOnboardPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+          </button>
+        </div>
       </label>
+
+      {onboardMode === "create" && (
+        <div className="space-y-1">
+          <label className="block space-y-1">
+            <span className="text-[#A8A095]">Conferma passphrase</span>
+            <input
+              type={showOnboardPass ? "text" : "password"}
+              required
+              minLength={4}
+              value={onboardConfirmPassphrase}
+              onChange={(e) => setOnboardConfirmPassphrase(e.target.value)}
+              placeholder="Ripeti esattamente la passphrase"
+              className="w-full rounded-xl bg-[#0C0B0A] border border-[#2E2A26] px-3 py-2 text-[#F3EFEA]"
+            />
+          </label>
+          <p className="text-[11px] text-[#A8A095]">
+            Conservatela entrambi: senza questa frase i log cifrati non sono recuperabili.
+          </p>
+        </div>
+      )}
 
       <label className="flex items-center gap-2 text-[11px] text-[#A8A095] cursor-pointer">
         <input
@@ -731,7 +881,10 @@ export function App() {
       </button>
 
       {onboardErr && (
-        <p className="rounded-xl border border-[#F04438]/40 bg-[#F04438]/10 p-2 text-[#FECACA]">
+        <p
+          role="alert"
+          className="rounded-xl border border-[#F04438]/40 bg-[#F04438]/10 p-2 text-[#FECACA]"
+        >
           {onboardErr}
         </p>
       )}
@@ -792,9 +945,15 @@ export function App() {
           </div>
 
           <div className="flex items-center gap-1.5">
-            <nav className="hidden sm:inline-flex rounded-xl bg-[#0C0B0A] p-0.5 border border-[#2E2A26] mr-1">
+            <nav
+              role="tablist"
+              aria-label="Navigazione principale"
+              className="hidden sm:inline-flex rounded-xl bg-[#0C0B0A] p-0.5 border border-[#2E2A26] mr-1"
+            >
               <button
                 type="button"
+                role="tab"
+                aria-selected={tab === "spools"}
                 onClick={() => setTab("spools")}
                 className={`tactile-btn inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-medium cursor-pointer ${
                   tab === "spools"
@@ -806,6 +965,8 @@ export function App() {
               </button>
               <button
                 type="button"
+                role="tab"
+                aria-selected={tab === "history"}
                 onClick={() => setTab("history")}
                 className={`tactile-btn inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-medium cursor-pointer ${
                   tab === "history"
@@ -836,7 +997,7 @@ export function App() {
               <button
                 type="button"
                 onClick={() => setGroupDrawerOpen(true)}
-                className="tactile-btn p-2 rounded-xl bg-[#181614] hover:bg-[#1E1B18] border border-[#2E2A26] text-[#E6DFD6] cursor-pointer"
+                className="tactile-btn min-h-[44px] min-w-[44px] sm:min-h-0 sm:min-w-0 inline-flex items-center justify-center p-2 rounded-xl bg-[#181614] hover:bg-[#1E1B18] border border-[#2E2A26] text-[#E6DFD6] cursor-pointer"
                 title="Gruppo e Account"
                 aria-label="Gruppo e Account"
               >
@@ -849,21 +1010,11 @@ export function App() {
               onClick={() =>
                 activeGroup ? loadGroupData(activeGroup.id) : loadGroupsAndRestore()
               }
-              className="tactile-btn p-2 rounded-xl bg-[#181614] hover:bg-[#1E1B18] border border-[#2E2A26] text-[#E6DFD6] cursor-pointer"
+              className="tactile-btn min-h-[44px] min-w-[44px] sm:min-h-0 sm:min-w-0 inline-flex items-center justify-center p-2 rounded-xl bg-[#181614] hover:bg-[#1E1B18] border border-[#2E2A26] text-[#E6DFD6] cursor-pointer"
               title="Aggiorna dati"
               aria-label="Aggiorna dati"
             >
               <RefreshCw className={`w-4 h-4 ${refreshing ? "animate-spin" : ""}`} />
-            </button>
-
-            <button
-              type="button"
-              onClick={() => supabase.auth.signOut()}
-              className="tactile-btn p-2 rounded-xl bg-[#181614] hover:bg-[#1E1B18] border border-[#2E2A26] text-[#A8A095] hover:text-[#F3EFEA] cursor-pointer"
-              title="Esci"
-              aria-label="Esci"
-            >
-              <LogOut className="w-4 h-4" />
             </button>
           </div>
         </div>
@@ -871,7 +1022,10 @@ export function App() {
 
       <main className="max-w-4xl mx-auto p-4 space-y-4">
         {groupLoadError && (
-          <div className="rounded-2xl border border-[#F04438]/50 bg-[#F04438]/10 p-3.5 flex flex-wrap items-center justify-between gap-2 text-xs text-[#FECACA]">
+          <div
+            role="alert"
+            className="rounded-2xl border border-[#F04438]/50 bg-[#F04438]/10 p-3.5 flex flex-wrap items-center justify-between gap-2 text-xs text-[#FECACA]"
+          >
             <span className="flex items-center gap-2">
               <AlertTriangle className="w-4 h-4 text-[#F04438] shrink-0" />
               <span>{groupLoadError}</span>
@@ -879,7 +1033,7 @@ export function App() {
             <button
               type="button"
               onClick={() => loadGroupsAndRestore()}
-              className="tactile-btn px-3 py-1.5 rounded-lg bg-[#F04438] text-white font-semibold cursor-pointer"
+              className="tactile-btn min-h-[44px] sm:min-h-0 px-3 py-1.5 rounded-lg bg-[#F04438] text-white font-semibold cursor-pointer"
             >
               Riprova
             </button>
@@ -888,6 +1042,7 @@ export function App() {
 
         {groups.length > 1 && (
           <select
+            aria-label="Seleziona gruppo attivo"
             value={activeGroup?.id ?? ""}
             onChange={(e) => handleSelectGroup(e.target.value)}
             className="w-full sm:w-auto rounded-xl bg-[#181614] border border-[#2E2A26] px-3 py-2 text-xs text-[#F3EFEA]"
@@ -915,8 +1070,18 @@ export function App() {
             />
 
             {actionErr && (
-              <div className="rounded-xl border border-[#F04438]/40 bg-[#F04438]/10 p-2.5 text-xs text-[#FCA5A5]">
-                {actionErr}
+              <div
+                role="alert"
+                className="rounded-xl border border-[#F04438]/40 bg-[#F04438]/10 p-2.5 text-xs text-[#FECACA] flex items-center justify-between gap-2"
+              >
+                <span>{actionErr}</span>
+                <button
+                  type="button"
+                  onClick={() => setActionErr(null)}
+                  className="text-xs underline cursor-pointer shrink-0"
+                >
+                  Chiudi
+                </button>
               </div>
             )}
 
@@ -944,8 +1109,9 @@ export function App() {
                     </div>
                     <button
                       type="button"
-                      onClick={handleSettleBalance}
-                      className="tactile-btn px-3 py-1.5 rounded-lg bg-[#F04438] hover:bg-[#DC2626] text-white font-semibold shrink-0 cursor-pointer"
+                      disabled={settlingBalance}
+                      onClick={() => setSettleModalOpen(true)}
+                      className="tactile-btn min-h-[44px] sm:min-h-0 px-3 py-1.5 rounded-lg bg-[#F04438] hover:bg-[#DC2626] disabled:opacity-50 text-white font-semibold shrink-0 cursor-pointer"
                     >
                       Compensa quota
                     </button>
@@ -993,7 +1159,7 @@ export function App() {
                         >
                           <div className="flex items-center gap-2.5 text-[#A8A095]">
                             <div className="w-10 h-10 rounded-full border border-dashed border-[#37322D] bg-[#0C0B0A] flex items-center justify-center shrink-0">
-                              <Disc className="w-4 h-4 text-[#787168]" />
+                              <Disc className="w-4 h-4 text-[#908980]" />
                             </div>
                             <div>
                               <span className="font-mono font-semibold text-[#F3EFEA] block">
@@ -1012,7 +1178,7 @@ export function App() {
                               setModalAceSlot(slotNum);
                               setModalOpen(true);
                             }}
-                            className="tactile-btn inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-[#1E1B18] hover:bg-[#26221E] border border-[#2E2A26] text-[#E6DFD6] cursor-pointer"
+                            className="tactile-btn min-h-[44px] sm:min-h-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-[#1E1B18] hover:bg-[#26221E] border border-[#2E2A26] text-[#E6DFD6] cursor-pointer"
                           >
                             <Plus className="w-3.5 h-3.5 text-[#FF5C1B]" /> Carica
                           </button>
@@ -1134,17 +1300,33 @@ export function App() {
 
       {/* Group & Account Drawer Modal */}
       {groupDrawerOpen && activeGroup && (
-        <div className="fixed inset-0 z-50 bg-black/75 flex items-end sm:items-center justify-center p-0 sm:p-4">
-          <div className="w-full sm:max-w-md max-h-[90vh] overflow-y-auto rounded-t-2xl sm:rounded-2xl border border-[#2E2A26] bg-[#181614] p-4 space-y-3.5 text-xs pb-safe">
+        <div
+          className="fixed inset-0 z-50 bg-black/75 flex items-end sm:items-center justify-center p-0 sm:p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !onboardBusy) setGroupDrawerOpen(false);
+          }}
+        >
+          <div
+            ref={groupDrawerRef}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="group-drawer-title"
+            tabIndex={-1}
+            className="w-full sm:max-w-md max-h-[90vh] overflow-y-auto rounded-t-2xl sm:rounded-2xl border border-[#2E2A26] bg-[#181614] p-4 space-y-3.5 text-xs pb-safe focus:outline-none"
+          >
             <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2 font-semibold text-sm text-[#F3EFEA]">
+              <div
+                id="group-drawer-title"
+                className="flex items-center gap-2 font-semibold text-sm text-[#F3EFEA]"
+              >
                 <Users className="w-4 h-4 text-[#FF5C1B]" />
                 Gruppo e Account
               </div>
               <button
                 type="button"
+                disabled={onboardBusy}
                 onClick={() => setGroupDrawerOpen(false)}
-                className="tactile-btn p-1.5 rounded-lg text-[#A8A095] hover:text-[#F3EFEA] cursor-pointer"
+                className="tactile-btn min-h-[44px] min-w-[44px] sm:min-h-0 sm:min-w-0 inline-flex items-center justify-center p-1.5 rounded-lg text-[#A8A095] hover:text-[#F3EFEA] cursor-pointer"
                 aria-label="Chiudi"
               >
                 <X className="w-4 h-4" />
@@ -1160,7 +1342,7 @@ export function App() {
                 <button
                   type="button"
                   onClick={copyInvite}
-                  className="tactile-btn inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#181614] border border-[#2E2A26] font-mono text-[11px] text-[#E6DFD6] cursor-pointer"
+                  className="tactile-btn min-h-[44px] sm:min-h-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#181614] border border-[#2E2A26] font-mono text-[11px] text-[#E6DFD6] cursor-pointer"
                 >
                   {copiedInvite ? (
                     <Check className="w-3 h-3 text-[#34D399]" />
@@ -1175,9 +1357,10 @@ export function App() {
                 <label className="block space-y-1">
                   <span className="text-[11px] text-[#A8A095]">Cambia gruppo</span>
                   <select
+                    aria-label="Cambia gruppo attivo"
                     value={activeGroup.id}
                     onChange={(e) => handleSelectGroup(e.target.value)}
-                    className="w-full rounded-lg bg-[#181614] border border-[#2E2A26] px-2.5 py-1.5 text-[#F3EFEA]"
+                    className="w-full rounded-lg bg-[#181614] border border-[#2E2A26] px-2.5 py-2 text-[#F3EFEA]"
                   >
                     {groups.map((g) => (
                       <option key={g.id} value={g.id}>
@@ -1211,7 +1394,7 @@ export function App() {
                     handleLockKey();
                     setGroupDrawerOpen(false);
                   }}
-                  className="tactile-btn flex-1 inline-flex items-center justify-center gap-1.5 py-2 rounded-xl bg-[#0C0B0A] border border-[#2E2A26] text-[#E6DFD6] cursor-pointer"
+                  className="tactile-btn min-h-[44px] sm:min-h-0 flex-1 inline-flex items-center justify-center gap-1.5 py-2 rounded-xl bg-[#0C0B0A] border border-[#2E2A26] text-[#E6DFD6] cursor-pointer"
                 >
                   <Lock className="w-3.5 h-3.5 text-[#E0A44B]" />
                   Blocca chiave
@@ -1220,7 +1403,7 @@ export function App() {
               <button
                 type="button"
                 onClick={() => supabase.auth.signOut()}
-                className="tactile-btn flex-1 inline-flex items-center justify-center gap-1.5 py-2 rounded-xl bg-[#F04438]/15 border border-[#F04438]/40 text-[#FCA5A5] cursor-pointer"
+                className="tactile-btn min-h-[44px] sm:min-h-0 flex-1 inline-flex items-center justify-center gap-1.5 py-2 rounded-xl bg-[#F04438]/15 border border-[#F04438]/40 text-[#FCA5A5] cursor-pointer"
               >
                 <LogOut className="w-3.5 h-3.5" />
                 Esci ({session.user.email})
@@ -1232,14 +1415,137 @@ export function App() {
         </div>
       )}
 
+      {/* Settle Balance Confirmation Modal */}
+      {settleModalOpen && activeGroup && friendBalance.per_spool_debts.length > 0 && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 flex items-end sm:items-center justify-center p-0 sm:p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !settlingBalance) setSettleModalOpen(false);
+          }}
+        >
+          <form
+            ref={settleDialogRef as unknown as React.RefObject<HTMLFormElement>}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="web-settle-title"
+            tabIndex={-1}
+            onSubmit={handleSettleBalance}
+            className="w-full sm:max-w-md rounded-t-2xl sm:rounded-2xl border border-[#2E2A26] bg-[#181614] p-4 space-y-3.5 text-xs pb-safe focus:outline-none"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h3
+                id="web-settle-title"
+                className="text-sm font-semibold text-[#F3EFEA] flex items-center gap-2"
+              >
+                <Scale className="w-4 h-4 text-[#F04438]" />
+                Conferma compensazione quote
+              </h3>
+              <button
+                type="button"
+                disabled={settlingBalance}
+                onClick={() => setSettleModalOpen(false)}
+                className="tactile-btn min-h-[44px] min-w-[44px] sm:min-h-0 sm:min-w-0 inline-flex items-center justify-center p-1.5 rounded-lg text-[#A8A095] hover:text-[#F3EFEA] cursor-pointer"
+                aria-label="Chiudi"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <p className="text-[#A8A095]">
+              Verranno registrati log cifrati di compensazione per riequilibrare le quote sforate:
+            </p>
+
+            <ul className="space-y-1.5 rounded-xl border border-[#2E2A26] bg-[#0C0B0A] p-3">
+              {friendBalance.per_spool_debts.map((d) => {
+                const debtorName =
+                  members.find((m) => m.user_id === d.debtor_user_id)?.display_name ?? "Membro";
+                const creditorName =
+                  members.find((m) => m.user_id === d.creditor_user_id)?.display_name ?? "Amico";
+                return (
+                  <li
+                    key={d.spool_id}
+                    className="flex items-center justify-between gap-2 font-mono tabular-nums"
+                  >
+                    <span className="text-[#E6DFD6] truncate">{d.spool_name}</span>
+                    <span className="text-[#FCA5A5] shrink-0">
+                      {debtorName} → {creditorName}: {d.amount_grams.toFixed(1)}g
+                    </span>
+                  </li>
+                );
+              })}
+            </ul>
+
+            {!groupKey && (
+              <div className="space-y-2 rounded-xl border border-[#2E2A26] bg-[#0C0B0A] p-3">
+                <label className="block space-y-1">
+                  <span className="text-[#A8A095]">
+                    Passphrase condivisa (per sbloccare e cifrare il log)
+                  </span>
+                  <input
+                    type="password"
+                    required
+                    value={settlePassphrase}
+                    onChange={(e) => setSettlePassphrase(e.target.value)}
+                    placeholder="Passphrase del gruppo"
+                    className="w-full rounded-xl bg-[#181614] border border-[#2E2A26] px-2.5 py-2 text-[#F3EFEA]"
+                  />
+                </label>
+                <label className="flex items-center gap-2 text-[11px] text-[#A8A095] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={settleRemember}
+                    onChange={(e) => setSettleRemember(e.target.checked)}
+                    className="accent-[#FF5C1B]"
+                  />
+                  Ricorda chiave sblocco su questo dispositivo
+                </label>
+              </div>
+            )}
+
+            {settleErr && (
+              <p
+                role="alert"
+                className="rounded-xl border border-[#F04438]/40 bg-[#F04438]/10 p-2.5 text-xs text-[#FECACA]"
+              >
+                {settleErr}
+              </p>
+            )}
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={settlingBalance}
+                onClick={() => setSettleModalOpen(false)}
+                className="tactile-btn min-h-[44px] sm:min-h-0 flex-1 py-2 rounded-xl bg-[#0C0B0A] border border-[#2E2A26] text-[#E6DFD6] cursor-pointer"
+              >
+                Annulla
+              </button>
+              <button
+                type="submit"
+                disabled={settlingBalance}
+                className="tactile-btn min-h-[44px] sm:min-h-0 flex-1 py-2 rounded-xl bg-[#F04438] hover:bg-[#DC2626] disabled:opacity-50 text-white font-semibold cursor-pointer"
+              >
+                {settlingBalance ? "Registrazione..." : "Conferma compensazione"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
       {/* Mobile Bottom Navigation */}
       {activeGroup && (
-        <nav className="sm:hidden fixed bottom-0 inset-x-0 z-30 border-t border-[#2E2A26] bg-[#11100F]/95 px-4 pt-2 pb-safe">
+        <nav
+          role="tablist"
+          aria-label="Navigazione mobile"
+          className="sm:hidden fixed bottom-0 inset-x-0 z-30 border-t border-[#2E2A26] bg-[#11100F]/95 px-4 pt-2 pb-safe"
+        >
           <div className="grid grid-cols-3 gap-2">
             <button
               type="button"
+              role="tab"
+              aria-selected={tab === "spools"}
               onClick={() => setTab("spools")}
-              className={`tactile-btn flex flex-col items-center justify-center gap-0.5 py-1.5 rounded-xl text-[11px] font-medium cursor-pointer ${
+              className={`tactile-btn min-h-[44px] flex flex-col items-center justify-center gap-0.5 py-1.5 rounded-xl text-[11px] font-medium cursor-pointer ${
                 tab === "spools" ? "text-[#FF5C1B] bg-[#181614]" : "text-[#A8A095]"
               }`}
             >
@@ -1255,7 +1561,7 @@ export function App() {
                 setModalAceSlot(1);
                 setModalOpen(true);
               }}
-              className="tactile-btn flex flex-col items-center justify-center gap-0.5 py-1.5 rounded-xl text-[11px] font-semibold bg-[#FF5C1B] text-[#11100F] cursor-pointer"
+              className="tactile-btn min-h-[44px] flex flex-col items-center justify-center gap-0.5 py-1.5 rounded-xl text-[11px] font-semibold bg-[#FF5C1B] text-[#11100F] cursor-pointer"
             >
               <Plus className="w-4 h-4" />
               Nuova / Rett.
@@ -1263,8 +1569,10 @@ export function App() {
 
             <button
               type="button"
+              role="tab"
+              aria-selected={tab === "history"}
               onClick={() => setTab("history")}
-              className={`tactile-btn flex flex-col items-center justify-center gap-0.5 py-1.5 rounded-xl text-[11px] font-medium cursor-pointer ${
+              className={`tactile-btn min-h-[44px] flex flex-col items-center justify-center gap-0.5 py-1.5 rounded-xl text-[11px] font-medium cursor-pointer ${
                 tab === "history" ? "text-[#FF5C1B] bg-[#181614]" : "text-[#A8A095]"
               }`}
             >

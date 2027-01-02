@@ -101,14 +101,20 @@ export function LoginView() {
           onSubmit={handleSubmit}
           className="rounded-2xl border border-[#2E2A26] bg-[#181614] p-4 space-y-3.5"
         >
-          <div className="grid grid-cols-2 rounded-xl bg-[#0C0B0A] p-0.5 border border-[#2E2A26]">
+          <div
+            role="tablist"
+            aria-label="Modalità accesso"
+            className="grid grid-cols-2 rounded-xl bg-[#0C0B0A] p-0.5 border border-[#2E2A26]"
+          >
             <button
               type="button"
+              role="tab"
+              aria-selected={mode === "signin"}
               onClick={() => {
                 setMode("signin");
                 setError(null);
               }}
-              className={`tactile-btn py-1.5 rounded-lg text-xs font-medium cursor-pointer ${
+              className={`tactile-btn py-2 sm:py-1.5 rounded-lg text-xs font-medium cursor-pointer ${
                 mode === "signin"
                   ? "bg-[#1E1B18] text-[#F3EFEA] border border-[#433D37]"
                   : "text-[#A8A095] border border-transparent"
@@ -118,11 +124,13 @@ export function LoginView() {
             </button>
             <button
               type="button"
+              role="tab"
+              aria-selected={mode === "signup"}
               onClick={() => {
                 setMode("signup");
                 setError(null);
               }}
-              className={`tactile-btn py-1.5 rounded-lg text-xs font-medium cursor-pointer ${
+              className={`tactile-btn py-2 sm:py-1.5 rounded-lg text-xs font-medium cursor-pointer ${
                 mode === "signup"
                   ? "bg-[#1E1B18] text-[#F3EFEA] border border-[#433D37]"
                   : "text-[#A8A095] border border-transparent"
@@ -179,19 +187,26 @@ export function LoginView() {
           </button>
 
           {error && (
-            <div className="rounded-xl border border-[#F04438]/40 bg-[#F04438]/10 p-2.5 text-xs text-[#FECACA]">
+            <div
+              role="alert"
+              className="rounded-xl border border-[#F04438]/40 bg-[#F04438]/10 p-2.5 text-xs text-[#FECACA]"
+            >
               {error}
             </div>
           )}
           {info && (
-            <div className="rounded-xl border border-[#34D399]/40 bg-[#34D399]/10 p-2.5 text-xs text-[#6EE7B7]">
+            <div
+              role="status"
+              aria-live="polite"
+              className="rounded-xl border border-[#34D399]/40 bg-[#34D399]/10 p-2.5 text-xs text-[#6EE7B7]"
+            >
               {info}
             </div>
           )}
         </form>
 
-        <p className="flex items-center justify-center gap-1.5 text-[11px] text-[#787168]">
-          <Lock className="w-3 h-3" />
+        <p className="flex items-center justify-center gap-1.5 text-xs text-[#908980]">
+          <Lock className="w-3.5 h-3.5 shrink-0" />
           Protetto da Supabase Auth e Row Level Security
         </p>
       </div>

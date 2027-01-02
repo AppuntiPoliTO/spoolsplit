@@ -339,7 +339,11 @@ export function LivePrintBanner({
           )}
         </div>
 
-        <div className="inline-flex rounded-lg bg-[#0C0B0A] p-0.5 border border-[#2E2A26]">
+        <div
+          role="group"
+          aria-label="Assegnazione stampa"
+          className="inline-flex rounded-lg bg-[#0C0B0A] p-0.5 border border-[#2E2A26]"
+        >
           {(
             [
               { id: "self_user", label: "Io" },
@@ -350,6 +354,7 @@ export function LivePrintBanner({
             <button
               key={opt.id}
               type="button"
+              aria-pressed={assignment === opt.id}
               onClick={() => onChangeAssignment(opt.id)}
               className={`tactile-btn px-2.5 py-1 text-xs font-medium rounded-md cursor-pointer ${
                 assignment === opt.id
