@@ -153,6 +153,7 @@ pub struct AppState {
     pub anycubic_token: RwLock<Option<AnycubicTokenSecret>>,
     pub cloud_printers: RwLock<Vec<AnycubicPrinterSummary>>,
     pub pending_cloud_projects: RwLock<Vec<CloudProjectRecord>>,
+    pub recently_handled_cloud_ids: RwLock<HashSet<String>>,
     pub telegram_notified_ids: RwLock<HashSet<String>>,
     pub active_print_claim: RwLock<Option<ActivePrintClaim>>,
     pub spools: RwLock<Vec<Spool>>,
@@ -174,6 +175,7 @@ pub struct AppState {
     pub last_live_telemetry_push: RwLock<Option<(std::time::Instant, PrinterState)>>,
     pub last_ace_snapshot: RwLock<Option<(String, bool, Vec<AceSlotReading>)>>,
     pub ace_sync_lock: tokio::sync::Mutex<()>,
+    pub flush_lock: tokio::sync::Mutex<()>,
     pub available_update: RwLock<Option<UpdateInfo>>,
     pub last_sync_at: RwLock<Option<DateTime<Utc>>>,
 }
@@ -226,6 +228,7 @@ impl AppState {
             anycubic_token: RwLock::new(cached_anycubic),
             cloud_printers: RwLock::new(Vec::new()),
             pending_cloud_projects: RwLock::new(Vec::new()),
+            recently_handled_cloud_ids: RwLock::new(HashSet::new()),
             telegram_notified_ids: RwLock::new(HashSet::new()),
             active_print_claim: RwLock::new(None),
             spools: RwLock::new(Vec::new()),
@@ -247,6 +250,7 @@ impl AppState {
             last_live_telemetry_push: RwLock::new(None),
             last_ace_snapshot: RwLock::new(None),
             ace_sync_lock: tokio::sync::Mutex::new(()),
+            flush_lock: tokio::sync::Mutex::new(()),
             available_update: RwLock::new(None),
             last_sync_at: RwLock::new(None),
         })
@@ -261,6 +265,7 @@ impl AppState {
         *self.anycubic_token.write().await = None;
         *self.cloud_printers.write().await = Vec::new();
         *self.pending_cloud_projects.write().await = Vec::new();
+        self.recently_handled_cloud_ids.write().await.clear();
         *self.active_print_claim.write().await = None;
         *self.active_group.write().await = None;
         *self.groups.write().await = Vec::new();
@@ -753,17 +758,19 @@ impl AppState {
         } else {
             settings.history_since_ts
         };
-        let Ok(projects) = client.fetch_projects_since(since_ts, 4).await else {
+        let Ok(projects) = client.fetch_projects_since(since_ts, 2).await else {
             return;
         };
 
         let known_ids = self.collect_known_cloud_ids(group.id, existing_logs).await;
         let dismissed: HashSet<&str> = group.dismissed_cloud_ids.iter().map(|s| s.as_str()).collect();
+        let recently_handled = self.recently_handled_cloud_ids.read().await.clone();
 
         let pending: Vec<CloudProjectRecord> = projects
             .into_iter()
             .filter(|p| matches!(p.state, PrinterState::Completed | PrinterState::Cancelled))
             .filter(|p| !known_ids.contains(&p.project_id))
+            .filter(|p| !recently_handled.contains(&p.project_id))
             .filter(|p| !dismissed.contains(p.project_id.as_str()))
             .collect();
 
@@ -814,18 +821,20 @@ impl AppState {
         } else {
             settings.history_since_ts
         };
-        let projects = client.fetch_projects_since(since_ts, 4).await?;
+        let projects = client.fetch_projects_since(since_ts, 2).await?;
         let existing_logs = self
             .offline_queue
             .load_cached_logs(group.id)
             .unwrap_or_default();
         let known_ids = self.collect_known_cloud_ids(group.id, &existing_logs).await;
         let dismissed: HashSet<&str> = group.dismissed_cloud_ids.iter().map(|s| s.as_str()).collect();
+        let recently_handled = self.recently_handled_cloud_ids.read().await.clone();
 
         let pending: Vec<CloudProjectRecord> = projects
             .into_iter()
             .filter(|p| matches!(p.state, PrinterState::Completed | PrinterState::Cancelled))
             .filter(|p| !known_ids.contains(&p.project_id))
+            .filter(|p| !recently_handled.contains(&p.project_id))
             .filter(|p| !dismissed.contains(p.project_id.as_str()))
             .collect();
 
@@ -878,6 +887,11 @@ impl AppState {
             .iter()
             .find(|m| m.user_id != sess.user_id)
             .map(|m| m.user_id);
+        let user_display_name = members
+            .iter()
+            .find(|m| m.user_id == sess.user_id)
+            .map(|m| m.display_name.clone())
+            .unwrap_or_else(|| sess.email.clone());
 
         let status = if proj.state == PrinterState::Cancelled {
             PrintLogStatus::Cancelled
@@ -885,7 +899,7 @@ impl AppState {
             PrintLogStatus::Completed
         };
 
-        let plans: Vec<SpoolDeductionPlan> = if let Some(sid) = override_spool_id {
+        let mut plans: Vec<SpoolDeductionPlan> = if let Some(sid) = override_spool_id {
             let target = active_spools
                 .iter()
                 .find(|s| s.id == sid)
@@ -980,6 +994,39 @@ impl AppState {
             )
         };
 
+        // Always emit at least one log plan even when used_grams == 0 (e.g. 0%-cancelled print)
+        if plans.is_empty() {
+            let fallback_spool = proj
+                .materials
+                .first()
+                .and_then(|mat| {
+                    active_spools
+                        .iter()
+                        .find(|s| s.ace_slot == Some(mat.slot))
+                        .or_else(|| {
+                            active_spools
+                                .iter()
+                                .find(|s| s.material.eq_ignore_ascii_case(&mat.material_type))
+                        })
+                })
+                .or_else(|| {
+                    proj.active_slot
+                        .and_then(|sl| active_spools.iter().find(|s| s.ace_slot == Some(sl + 1)))
+                })
+                .unwrap_or(&active_spools[0]);
+            let expected = round2(proj.estimated_grams.max(0.0));
+            plans.push(SpoolDeductionPlan {
+                spool_id: fallback_spool.id,
+                spool_name: fallback_spool.name.clone(),
+                ace_slot: fallback_spool.ace_slot,
+                expected_grams: expected,
+                actual_grams: 0.0,
+                saved_grams: expected,
+                user_deductions: Vec::new(),
+            });
+        }
+
+        let mut optimistic_entries: Vec<DecryptedLogEntry> = Vec::with_capacity(plans.len());
         for plan in &plans {
             let mut slot_breakdown = BTreeMap::new();
             if let Some(slot_1based) = plan.ace_slot {
@@ -1008,8 +1055,9 @@ impl AppState {
             };
             let aad = format!("{}:{}", group.id, plan.spool_id);
             let blob = cipher.encrypt_json(&payload, aad.as_bytes())?;
+            let log_id = Uuid::new_v4();
             let rpc = RecordUsageRpcPayload {
-                p_log_id: Uuid::new_v4(),
+                p_log_id: log_id,
                 p_group_id: group.id,
                 p_spool_id: plan.spool_id,
                 p_status: status.as_db_str().to_string(),
@@ -1029,18 +1077,45 @@ impl AppState {
                     }
                 }
             }
+
+            optimistic_entries.push(DecryptedLogEntry {
+                id: log_id,
+                spool_id: plan.spool_id,
+                spool_name: plan.spool_name.clone(),
+                user_id: sess.user_id,
+                user_display_name: user_display_name.clone(),
+                status: status.as_db_str().to_string(),
+                grams_deducted: plan.actual_grams,
+                reverted_log_id: None,
+                created_at: Utc::now(),
+                payload: Some(payload),
+                decrypt_error: None,
+            });
         }
 
+        if !optimistic_entries.is_empty() {
+            let mut logs_guard = self.logs.write().await;
+            optimistic_entries.append(&mut *logs_guard);
+            *logs_guard = optimistic_entries;
+        }
+
+        self.recently_handled_cloud_ids
+            .write()
+            .await
+            .insert(project_id.to_string());
         self.pending_cloud_projects
             .write()
             .await
             .retain(|p| p.project_id != project_id);
         self.sync_notify.notify_one();
-        let _ = self.flush_offline_queue_once().await;
         Ok(())
     }
 
     pub async fn dismiss_cloud_project(&self, project_id: &str) -> Result<()> {
+        self.recently_handled_cloud_ids
+            .write()
+            .await
+            .insert(project_id.to_string());
         let group = self
             .active_group
             .read()
@@ -1182,6 +1257,7 @@ impl AppState {
     }
 
     pub async fn flush_offline_queue_once(&self) -> Result<()> {
+        let _flush_guard = self.flush_lock.lock().await;
         let pending = self.offline_queue.list_pending()?;
         if pending.is_empty() {
             return Ok(());
@@ -2183,6 +2259,7 @@ mod tests {
             anycubic_token: RwLock::new(None),
             cloud_printers: RwLock::new(Vec::new()),
             pending_cloud_projects: RwLock::new(Vec::new()),
+            recently_handled_cloud_ids: RwLock::new(HashSet::new()),
             telegram_notified_ids: RwLock::new(HashSet::new()),
             active_print_claim: RwLock::new(None),
             spools: RwLock::new(Vec::new()),
@@ -2204,6 +2281,7 @@ mod tests {
             last_live_telemetry_push: RwLock::new(None),
             last_ace_snapshot: RwLock::new(None),
             ace_sync_lock: tokio::sync::Mutex::new(()),
+            flush_lock: tokio::sync::Mutex::new(()),
             available_update: RwLock::new(None),
             last_sync_at: RwLock::new(None),
         }
@@ -2498,6 +2576,124 @@ mod tests {
         // Now simulate offline restart loading from SQLite cache: must STILL be 470g (not 440g!)
         state.load_offline_cache_for_user(user_id).await;
         assert_eq!(state.spools.read().await[0].quotas[0].remaining_grams, 470.0);
+        let _ = std::fs::remove_file(tmp);
+    }
+
+    #[tokio::test]
+    async fn import_cloud_project_0g_cancelled_creates_log_and_prevents_resurrection() {
+        let tmp = std::env::temp_dir().join(format!("spoolsplit_imp0g_{}.db", Uuid::new_v4()));
+        let state = test_state("http://127.0.0.1:1".to_string(), &tmp);
+
+        let user_id = Uuid::new_v4();
+        let group_id = Uuid::new_v4();
+        let spool_id = Uuid::new_v4();
+
+        state
+            .supabase
+            .read()
+            .await
+            .set_session(Some(AuthSession {
+                access_token: "eyJhbGciOiJIUzI1NiJ9.valid.sig".to_string(),
+                refresh_token: "ref".to_string(),
+                expires_at: Utc::now() + ChronoDuration::hours(1),
+                user_id,
+                email: "marco@example.com".to_string(),
+            }))
+            .await;
+        *state.session.write().await = state.supabase.read().await.get_session().await;
+
+        let cipher = GroupCipher::derive_key("secret-pass", "c2FsdHNhbHRzYWx0c2FsdA==").unwrap();
+        *state.cipher.write().await = Some(cipher);
+
+        *state.active_group.write().await = Some(GroupRecord {
+            id: group_id,
+            name: "Kobra 3".to_string(),
+            invite_code: "TEST1234".to_string(),
+            kdf_salt: "c2FsdHNhbHRzYWx0c2FsdA==".to_string(),
+            key_canary: None,
+            key_canary_nonce: None,
+            created_by: user_id,
+            created_at: Utc::now(),
+            encrypted_anycubic_token: None,
+            anycubic_token_nonce: None,
+            anycubic_token_updated_at: None,
+            selected_printer_id: None,
+            connected_printer_name: None,
+            connected_printer_online: false,
+            ace_slots_snapshot: Vec::new(),
+            dismissed_cloud_ids: Vec::new(),
+            history_since_ts: 1_796_922_045,
+        });
+
+        *state.group_members.write().await = vec![GroupMemberRecord {
+            group_id,
+            user_id,
+            display_name: "Marco".to_string(),
+            role: "owner".to_string(),
+            joined_at: Utc::now(),
+        }];
+
+        *state.spools.write().await = vec![Spool {
+            id: spool_id,
+            group_id,
+            name: "ACE #1 · PETG".to_string(),
+            material: "PETG".to_string(),
+            color_hex: "#212721".to_string(),
+            initial_total_grams: 1000.0,
+            ace_slot: Some(1),
+            last_ace_slot: Some(1),
+            ace_sku: None,
+            source: "ace_auto".to_string(),
+            low_threshold_grams: 50.0,
+            archived: false,
+            needs_setup: false,
+            partner_reserved_remaining: None,
+            cost_eur: None,
+            updated_at: Utc::now(),
+            quotas: vec![SpoolQuota {
+                id: Uuid::new_v4(),
+                spool_id,
+                user_id,
+                display_name: "Marco".to_string(),
+                initial_grams: 500.0,
+                remaining_grams: 500.0,
+                updated_at: Utc::now(),
+            }],
+        }];
+
+        *state.pending_cloud_projects.write().await = vec![CloudProjectRecord {
+            project_id: "proj-0g".to_string(),
+            filename: "failed_at_start.gcode".to_string(),
+            state: PrinterState::Cancelled,
+            current_layer: 0,
+            total_layers: 100,
+            progress_pct: 0.0,
+            estimated_grams: 12.5,
+            used_grams: 0.0,
+            created_at_ts: 1_798_900_000,
+            materials: Vec::new(),
+            active_slot: Some(0),
+        }];
+
+        state
+            .import_cloud_project("proj-0g", PrintAssignment::SelfUser, None)
+            .await
+            .expect("0g import must succeed");
+
+        assert!(state.pending_cloud_projects.read().await.is_empty());
+        assert!(state
+            .recently_handled_cloud_ids
+            .read()
+            .await
+            .contains("proj-0g"));
+        let logs = state.logs.read().await.clone();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(
+            logs[0].payload.as_ref().unwrap().filename,
+            "failed_at_start.gcode"
+        );
+        assert_eq!(logs[0].grams_deducted, 0.0);
+        assert_eq!(state.offline_queue.pending_count().unwrap(), 1);
         let _ = std::fs::remove_file(tmp);
     }
 }

@@ -497,14 +497,30 @@ impl AnycubicCloudClient {
             }
         }
 
-        for proj in collected.iter_mut().take(5) {
-            if let Ok(Ok(detail)) = tokio::time::timeout(
-                Duration::from_secs(4),
-                self.get_json_with_auto_refresh(&format!("/v2/project/info?id={}", proj.project_id)),
-            )
-            .await
-            {
-                enrich_project_detail(proj, &detail);
+        let mut enrich_set = tokio::task::JoinSet::new();
+        for (idx, proj) in collected.iter().enumerate() {
+            if !proj.materials.is_empty() || proj.used_grams > 0.01 {
+                continue;
+            }
+            if enrich_set.len() >= 3 {
+                break;
+            }
+            let client = self.clone();
+            let pid = proj.project_id.clone();
+            enrich_set.spawn(async move {
+                let res = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    client.get_json_with_auto_refresh(&format!("/v2/project/info?id={}", pid)),
+                )
+                .await;
+                (idx, res)
+            });
+        }
+        while let Some(joined) = enrich_set.join_next().await {
+            if let Ok((idx, Ok(Ok(detail)))) = joined {
+                if let Some(proj) = collected.get_mut(idx) {
+                    enrich_project_detail(proj, &detail);
+                }
             }
         }
         Ok(collected)

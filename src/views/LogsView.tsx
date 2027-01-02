@@ -75,11 +75,32 @@ export function LogsView({ snapshot, onUpdated, onRequestUnlock }: LogsViewProps
   const activeSpools = snapshot.spools.filter((s) => !s.archived);
   const pendingCloud = snapshot.pending_cloud_projects ?? [];
 
+  const withTimeout = <T,>(promise: Promise<T>, ms: number, msg: string): Promise<T> =>
+    new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(msg)), ms);
+      promise.then(
+        (v) => {
+          clearTimeout(timer);
+          resolve(v);
+        },
+        (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      );
+    });
+
   const handleRefreshCloud = async () => {
     setErr(null);
     setRefreshingCloud(true);
     try {
-      onUpdated(await api.fetchCloudHistory());
+      onUpdated(
+        await withTimeout(
+          api.fetchCloudHistory(),
+          15000,
+          "Timeout aggiornamento storico Cloud (15s): riprova tra poco.",
+        ),
+      );
     } catch (e) {
       setErr(formatUserError(e));
     } finally {
@@ -93,11 +114,15 @@ export function LogsView({ snapshot, onUpdated, onRequestUnlock }: LogsViewProps
     try {
       const override = spoolOverrides[projectId] || null;
       onUpdated(
-        await api.importCloudProject({
-          projectId,
-          assignment,
-          spoolId: override,
-        }),
+        await withTimeout(
+          api.importCloudProject({
+            projectId,
+            assignment,
+            spoolId: override,
+          }),
+          15000,
+          "Timeout registrazione stampa (15s): riprova.",
+        ),
       );
     } catch (e) {
       setErr(formatUserError(e));
@@ -110,7 +135,13 @@ export function LogsView({ snapshot, onUpdated, onRequestUnlock }: LogsViewProps
     setErr(null);
     setCloudBusyId(projectId);
     try {
-      onUpdated(await api.dismissCloudProject(projectId));
+      onUpdated(
+        await withTimeout(
+          api.dismissCloudProject(projectId),
+          15000,
+          "Timeout esclusione stampa (15s): riprova.",
+        ),
+      );
     } catch (e) {
       setErr(formatUserError(e));
     } finally {
@@ -122,7 +153,13 @@ export function LogsView({ snapshot, onUpdated, onRequestUnlock }: LogsViewProps
     setErr(null);
     setUndoingId(logId);
     try {
-      onUpdated(await api.undoPrintLog(logId));
+      onUpdated(
+        await withTimeout(
+          api.undoPrintLog(logId),
+          15000,
+          "Timeout annullamento log (15s): riprova.",
+        ),
+      );
     } catch (e) {
       setErr(formatUserError(e));
     } finally {
