@@ -22,6 +22,9 @@ export function formatUserError(err: unknown): string {
   if (lower.includes("10001") || lower.includes("401") || lower.includes("token anycubic scaduto")) {
     return "Token Anycubic Cloud scaduto o non valido: aggiornalo in Impostazioni → Anycubic Cloud.";
   }
+  if (lower.startsWith("timeout ") || lower.startsWith("timeout:")) {
+    return clean;
+  }
   if (lower.includes("timeout")) {
     return "Richiesta scaduta: controlla la connessione Internet e riprova.";
   }

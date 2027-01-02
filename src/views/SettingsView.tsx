@@ -756,6 +756,15 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
           </button>
         </div>
 
+        {!snapshot.telemetry.is_mock && snapshot.telemetry.last_error && (
+          <p
+            className="rounded-xl p-2.5 text-[11px]"
+            style={{ backgroundColor: "var(--warn-soft)", color: "var(--warn)" }}
+          >
+            Ultimo controllo Cloud: {snapshot.telemetry.last_error}
+          </p>
+        )}
+
         {cloudNotice && <p className="rounded-xl apple-well p-2.5">{cloudNotice}</p>}
 
         {/* Token Guide */}

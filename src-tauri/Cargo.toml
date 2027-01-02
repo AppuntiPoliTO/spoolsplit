@@ -1,6 +1,6 @@
 [package]
 name = "spoolsplit"
-version = "0.1.0"
+version = "0.1.1"
 description = "Gestione bobine 3D condivise con crittografia E2E e telemetria Anycubic Kobra 3"
 authors = ["SpoolSplit"]
 edition = "2021"

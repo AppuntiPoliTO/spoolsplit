@@ -1418,10 +1418,17 @@ pub async fn test_anycubic_cloud_connection(
             if let Some(p) = selected
                 .and_then(|id| report.printers.iter().find(|x| x.id == id))
                 .or_else(|| report.printers.first())
+                .cloned()
             {
-                let _ = state
-                    .apply_ace_and_printer_sync(&group.id, &p.name, p.online, &p.ace_slots)
-                    .await;
+                let bg_app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let st = bg_app.state::<AppState>();
+                    let _ = st
+                        .apply_ace_and_printer_sync(&group.id, &p.name, p.online, &p.ace_slots)
+                        .await;
+                    let bg_snap = st.snapshot().await;
+                    let _ = bg_app.emit("state:updated", &bg_snap);
+                });
             }
         }
     }

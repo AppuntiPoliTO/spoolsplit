@@ -355,17 +355,15 @@ impl AnycubicCloudClient {
     }
 
     pub async fn fetch_printers(&self) -> Result<(Vec<AnycubicPrinterSummary>, Value)> {
-        let (raw_res, all_res) = tokio::join!(
-            self.get_json_with_auto_refresh("/work/printer/getPrinters"),
-            tokio::time::timeout(
-                Duration::from_secs(4),
-                self.get_json_with_auto_refresh("/v2/printer/all"),
-            ),
-        );
-        let raw = raw_res?;
+        let raw = self.get_json_with_auto_refresh("/work/printer/getPrinters").await?;
         let mut printers = parse_printers_list(&raw);
 
         // Enrich with /v2/printer/all when available to ensure ACE Pro slots are complete
+        let all_res = tokio::time::timeout(
+            Duration::from_secs(3),
+            self.get_json_with_auto_refresh("/v2/printer/all"),
+        )
+        .await;
         if let Ok(Ok(all_raw)) = all_res {
             let extra = parse_printers_list(&all_raw);
             for p in &mut printers {
@@ -430,15 +428,15 @@ impl AnycubicCloudClient {
         let v2_path = format!("/v2/Printer/status?id={}", printer_id);
         let (statuses_res, info_res, v2_res) = tokio::join!(
             tokio::time::timeout(
-                Duration::from_secs(5),
+                Duration::from_millis(3500),
                 self.get_json_with_auto_refresh("/work/printer/printersStatus"),
             ),
             tokio::time::timeout(
-                Duration::from_secs(5),
+                Duration::from_millis(3500),
                 self.get_json_with_auto_refresh(&info_path),
             ),
             tokio::time::timeout(
-                Duration::from_secs(5),
+                Duration::from_millis(3500),
                 self.get_json_with_auto_refresh(&v2_path),
             ),
         );
