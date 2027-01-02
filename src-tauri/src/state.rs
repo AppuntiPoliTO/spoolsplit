@@ -450,8 +450,10 @@ impl AppState {
     pub async fn build_cloud_client(&self) -> Result<AnycubicCloudClient> {
         let mut token_secret = self.anycubic_token.read().await.clone();
         if token_secret.is_none() {
-            if let Some(group) = self.active_group.read().await.clone() {
-                if group.encrypted_anycubic_token.is_some() && self.cipher.read().await.is_some() {
+            let group_opt = self.active_group.read().await.clone();
+            if let Some(group) = group_opt {
+                let has_cipher = self.cipher.read().await.is_some();
+                if group.encrypted_anycubic_token.is_some() && has_cipher {
                     let _ = self.decrypt_group_token_without_restart(&group).await;
                     token_secret = self.anycubic_token.read().await.clone();
                 }
@@ -506,7 +508,8 @@ impl AppState {
 
     pub async fn restart_printer_monitor(&self, app: AppHandle) {
         *self.app_handle_slot.write().await = Some(app.clone());
-        if let Some(old_tx) = self.printer_task_shutdown.write().await.take() {
+        let old_tx = self.printer_task_shutdown.write().await.take();
+        if let Some(old_tx) = old_tx {
             let _ = old_tx.send(true);
         }
 
@@ -542,7 +545,8 @@ impl AppState {
         let supa = self.supabase.read().await.clone();
         let groups = supa.fetch_user_groups().await?;
         *self.groups.write().await = groups.clone();
-        if let Some(sess) = self.session.read().await.clone() {
+        let sess_opt = self.session.read().await.clone();
+        if let Some(sess) = sess_opt {
             let _ = self.offline_queue.save_cached_groups(sess.user_id, &groups);
         }
 
@@ -597,15 +601,15 @@ impl AppState {
         // Refresh group metadata (includes shared E2EE Anycubic token & selected printer)
         if let Ok(groups) = supa.fetch_user_groups().await {
             *self.groups.write().await = groups.clone();
-            if let Some(sess) = self.session.read().await.clone() {
+            let sess_opt = self.session.read().await.clone();
+            if let Some(sess) = sess_opt {
                 let _ = self.offline_queue.save_cached_groups(sess.user_id, &groups);
             }
             if let Some(mut updated_group) = groups.into_iter().find(|g| g.id == group_id) {
                 if updated_group.encrypted_anycubic_token.is_none() {
-                    if let (Some(local_secret), Some(cipher)) = (
-                        self.anycubic_token.read().await.clone(),
-                        self.cipher.read().await.clone(),
-                    ) {
+                    let local_secret_opt = self.anycubic_token.read().await.clone();
+                    let cipher_opt = self.cipher.read().await.clone();
+                    if let (Some(local_secret), Some(cipher)) = (local_secret_opt, cipher_opt) {
                         let aad = format!("{}:anycubic_token", updated_group.id);
                         if let Ok(blob) = cipher.encrypt_json(&local_secret, aad.as_bytes()) {
                             if let Ok(synced) = supa
@@ -695,8 +699,10 @@ impl AppState {
 
     pub async fn try_decrypt_and_apply_group_token(&self, group: &GroupRecord) {
         if self.decrypt_group_token_without_restart(group).await {
-            if let Some(app) = self.app_handle_slot.read().await.clone() {
-                if !self.settings.read().await.use_mock_printer {
+            let app_opt = self.app_handle_slot.read().await.clone();
+            if let Some(app) = app_opt {
+                let use_mock = self.settings.read().await.use_mock_printer;
+                if !use_mock {
                     self.restart_printer_monitor(app.clone()).await;
                 }
                 let snap = self.snapshot().await;
@@ -707,7 +713,8 @@ impl AppState {
 
     async fn apply_remote_claim(&self, claim_opt: Option<ActivePrintClaim>) {
         *self.active_print_claim.write().await = claim_opt.clone();
-        if let (Some(claim), Some(sess)) = (claim_opt, self.session.read().await.clone()) {
+        let sess_opt = self.session.read().await.clone();
+        if let (Some(claim), Some(sess)) = (claim_opt, sess_opt) {
             let mapped = if claim.split_mode == "shared_50_50" {
                 PrintAssignment::Split5050
             } else if claim.claimed_by_user_id == sess.user_id {
@@ -790,10 +797,10 @@ impl AppState {
         let members = self.group_members.read().await.clone();
         let users: Vec<String> = members.iter().map(|m| m.display_name.clone()).collect();
         let http = reqwest::Client::new();
-        let mut notified = self.telegram_notified_ids.write().await;
+        let already_notified = self.telegram_notified_ids.read().await.clone();
 
         for proj in pending.iter().take(10) {
-            if notified.contains(&proj.project_id) {
+            if already_notified.contains(&proj.project_id) {
                 continue;
             }
             let text = format_cloud_project_message(proj, &users);
@@ -802,7 +809,10 @@ impl AppState {
                 .await
                 .is_some()
             {
-                notified.insert(proj.project_id.clone());
+                self.telegram_notified_ids
+                    .write()
+                    .await
+                    .insert(proj.project_id.clone());
             }
         }
     }
@@ -1296,7 +1306,8 @@ impl AppState {
         }
 
         if synced_any {
-            if let Some(group) = self.active_group.read().await.clone() {
+            let group_opt = self.active_group.read().await.clone();
+            if let Some(group) = group_opt {
                 let _ = self.sync_from_remote(group.id).await;
             }
         }
@@ -1846,7 +1857,8 @@ impl AppState {
                 let state = app_sync.state::<AppState>();
                 let mut should_emit = false;
 
-                if let Some(sess_curr) = state.session.read().await.clone() {
+                let sess_opt = state.session.read().await.clone();
+                if let Some(sess_curr) = sess_opt {
                     let supa = state.supabase.read().await.clone();
                     let needs_jwt_refresh = supa
                         .get_session()
@@ -1889,9 +1901,11 @@ impl AppState {
 
                 if last_remote_pull.elapsed() >= std::time::Duration::from_secs(45) {
                     last_remote_pull = std::time::Instant::now();
-                    if state.session.read().await.is_some() && state.cipher.read().await.is_some()
-                    {
-                        if let Some(group) = state.active_group.read().await.clone() {
+                    let is_signed_in = state.session.read().await.is_some();
+                    let is_unlocked = state.cipher.read().await.is_some();
+                    if is_signed_in && is_unlocked {
+                        let group_opt = state.active_group.read().await.clone();
+                        if let Some(group) = group_opt {
                             if state.sync_from_remote(group.id).await.is_ok() {
                                 should_emit = true;
                             }
@@ -2694,6 +2708,233 @@ mod tests {
         );
         assert_eq!(logs[0].grams_deducted, 0.0);
         assert_eq!(state.offline_queue.pending_count().unwrap(), 1);
+        let _ = std::fs::remove_file(tmp);
+    }
+
+    #[tokio::test]
+    async fn flush_offline_queue_triggers_sync_from_remote_without_deadlock() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let user_id = Uuid::new_v4();
+        let group_id = Uuid::new_v4();
+        let spool_id = Uuid::new_v4();
+        let now_str = Utc::now().to_rfc3339();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let body = {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.contains("/rest/v1/rpc/record_print_usage") {
+                        "{}".to_string()
+                    } else if req.contains("/rest/v1/groups") {
+                        serde_json::json!([{
+                            "id": group_id,
+                            "name": "Kobra 3 Condivisa",
+                            "invite_code": "NODEADLK",
+                            "kdf_salt": "c2FsdHNhbHRzYWx0c2FsdA==",
+                            "key_canary": null,
+                            "key_canary_nonce": null,
+                            "created_by": user_id,
+                            "created_at": now_str,
+                            "dismissed_cloud_ids": [],
+                            "history_since_ts": 1_796_922_045
+                        }])
+                        .to_string()
+                    } else if req.contains("/rest/v1/group_members") {
+                        serde_json::json!([{
+                            "group_id": group_id,
+                            "user_id": user_id,
+                            "display_name": "Marco",
+                            "role": "owner",
+                            "joined_at": now_str
+                        }])
+                        .to_string()
+                    } else if req.contains("/rest/v1/spools") {
+                        serde_json::json!([{
+                            "id": spool_id,
+                            "group_id": group_id,
+                            "name": "ACE #1 · PETG",
+                            "material": "PETG",
+                            "color_hex": "#212721",
+                            "initial_total_grams": 1000.0,
+                            "ace_slot": 1,
+                            "last_ace_slot": 1,
+                            "ace_sku": null,
+                            "source": "ace_auto",
+                            "low_threshold_grams": 50.0,
+                            "archived": false,
+                            "needs_setup": false,
+                            "partner_reserved_remaining": 0.0,
+                            "cost_eur": null,
+                            "updated_at": now_str,
+                            "spool_quotas": [{
+                                "id": Uuid::new_v4(),
+                                "spool_id": spool_id,
+                                "user_id": user_id,
+                                "initial_grams": 500.0,
+                                "remaining_grams": 500.0,
+                                "updated_at": now_str
+                            }]
+                        }])
+                        .to_string()
+                    } else {
+                        "[]".to_string()
+                    }
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let tmp = std::env::temp_dir().join(format!("spoolsplit_nodl_{}.db", Uuid::new_v4()));
+        let state = test_state(format!("http://{addr}"), &tmp);
+        state
+            .supabase
+            .read()
+            .await
+            .set_session(Some(AuthSession {
+                access_token: "eyJhbGciOiJIUzI1NiJ9.valid.sig".to_string(),
+                refresh_token: "ref".to_string(),
+                expires_at: Utc::now() + ChronoDuration::hours(1),
+                user_id,
+                email: "marco@example.com".to_string(),
+            }))
+            .await;
+        *state.session.write().await = state.supabase.read().await.get_session().await;
+
+        let cipher = GroupCipher::derive_key("secret-pass", "c2FsdHNhbHRzYWx0c2FsdA==").unwrap();
+        *state.cipher.write().await = Some(cipher);
+
+        *state.active_group.write().await = Some(GroupRecord {
+            id: group_id,
+            name: "Kobra 3 Condivisa".to_string(),
+            invite_code: "NODEADLK".to_string(),
+            kdf_salt: "c2FsdHNhbHRzYWx0c2FsdA==".to_string(),
+            key_canary: None,
+            key_canary_nonce: None,
+            created_by: user_id,
+            created_at: Utc::now(),
+            encrypted_anycubic_token: None,
+            anycubic_token_nonce: None,
+            anycubic_token_updated_at: None,
+            selected_printer_id: None,
+            connected_printer_name: None,
+            connected_printer_online: false,
+            ace_slots_snapshot: Vec::new(),
+            dismissed_cloud_ids: Vec::new(),
+            history_since_ts: 1_796_922_045,
+        });
+
+        *state.group_members.write().await = vec![GroupMemberRecord {
+            group_id,
+            user_id,
+            display_name: "Marco".to_string(),
+            role: "owner".to_string(),
+            joined_at: Utc::now(),
+        }];
+
+        *state.spools.write().await = vec![Spool {
+            id: spool_id,
+            group_id,
+            name: "ACE #1 · PETG".to_string(),
+            material: "PETG".to_string(),
+            color_hex: "#212721".to_string(),
+            initial_total_grams: 1000.0,
+            ace_slot: Some(1),
+            last_ace_slot: Some(1),
+            ace_sku: None,
+            source: "ace_auto".to_string(),
+            low_threshold_grams: 50.0,
+            archived: false,
+            needs_setup: false,
+            partner_reserved_remaining: None,
+            cost_eur: None,
+            updated_at: Utc::now(),
+            quotas: vec![SpoolQuota {
+                id: Uuid::new_v4(),
+                spool_id,
+                user_id,
+                display_name: "Marco".to_string(),
+                initial_grams: 500.0,
+                remaining_grams: 500.0,
+                updated_at: Utc::now(),
+            }],
+        }];
+
+        *state.pending_cloud_projects.write().await = vec![
+            CloudProjectRecord {
+                project_id: "proj-dl-1".to_string(),
+                filename: "first.gcode".to_string(),
+                state: PrinterState::Completed,
+                current_layer: 50,
+                total_layers: 50,
+                progress_pct: 100.0,
+                estimated_grams: 10.0,
+                used_grams: 10.0,
+                created_at_ts: 1_798_900_000,
+                materials: Vec::new(),
+                active_slot: Some(0),
+            },
+            CloudProjectRecord {
+                project_id: "proj-dl-2".to_string(),
+                filename: "second.gcode".to_string(),
+                state: PrinterState::Completed,
+                current_layer: 80,
+                total_layers: 80,
+                progress_pct: 100.0,
+                estimated_grams: 20.0,
+                used_grams: 20.0,
+                created_at_ts: 1_798_900_100,
+                materials: Vec::new(),
+                active_slot: Some(0),
+            },
+        ];
+
+        // 1st import + flush -> sync_from_remote must NOT self-deadlock on active_group
+        state
+            .import_cloud_project("proj-dl-1", PrintAssignment::SelfUser, None)
+            .await
+            .unwrap();
+        let flush1 = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            state.flush_offline_queue_once(),
+        )
+        .await;
+        assert!(matches!(flush1, Ok(Ok(()))), "1st flush hung or failed: {:?}", flush1);
+        assert_eq!(state.offline_queue.pending_count().unwrap(), 0);
+
+        // 2nd import + flush + snapshot -> must remain responsive without any lock contention
+        state
+            .import_cloud_project("proj-dl-2", PrintAssignment::SelfUser, None)
+            .await
+            .unwrap();
+        let flush2 = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            state.flush_offline_queue_once(),
+        )
+        .await;
+        assert!(matches!(flush2, Ok(Ok(()))), "2nd flush hung or failed: {:?}", flush2);
+        assert_eq!(state.offline_queue.pending_count().unwrap(), 0);
+
+        let snap_res = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            state.snapshot(),
+        )
+        .await;
+        assert!(snap_res.is_ok(), "snapshot() hung after flush");
         let _ = std::fs::remove_file(tmp);
     }
 }

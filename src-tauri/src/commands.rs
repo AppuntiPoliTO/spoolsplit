@@ -129,7 +129,8 @@ pub async fn create_group(
     }
     let should_remember = state.settings.read().await.remember_group_key;
     if should_remember {
-        if let Some(sess) = state.session.read().await.clone() {
+        let sess_opt = state.session.read().await.clone();
+        if let Some(sess) = sess_opt {
             if let Err(err) =
                 CredentialStore::save_group_key(sess.user_id, group.id, &cipher.export_key_b64())
             {
@@ -239,7 +240,8 @@ pub async fn join_group(
     }
     let should_remember = state.settings.read().await.remember_group_key;
     if should_remember {
-        if let Some(sess) = state.session.read().await.clone() {
+        let sess_opt = state.session.read().await.clone();
+        if let Some(sess) = sess_opt {
             if let Err(err) =
                 CredentialStore::save_group_key(sess.user_id, group.id, &cipher.export_key_b64())
             {
@@ -256,7 +258,8 @@ pub async fn join_group(
         .refresh_groups_and_cache()
         .await
         .map_err(|e| e.to_string())?;
-    if !state.settings.read().await.use_mock_printer {
+    let use_mock = state.settings.read().await.use_mock_printer;
+    if !use_mock {
         state.restart_printer_monitor(app.clone()).await;
     }
     let snap = state.snapshot().await;
@@ -289,15 +292,19 @@ pub async fn unlock_group(
     }
     let should_remember = state.settings.read().await.remember_group_key;
     if should_remember {
-        if let Some(sess) = state.session.read().await.clone() {
+        let sess_opt = state.session.read().await.clone();
+        if let Some(sess) = sess_opt {
             if let Err(err) =
                 CredentialStore::save_group_key(sess.user_id, group.id, &cipher.export_key_b64())
             {
                 error!("Salvataggio chiave gruppo fallito: {err}");
             }
         }
-    } else if let Some(sess) = state.session.read().await.clone() {
-        let _ = CredentialStore::clear_group_key(sess.user_id, group.id);
+    } else {
+        let sess_opt = state.session.read().await.clone();
+        if let Some(sess) = sess_opt {
+            let _ = CredentialStore::clear_group_key(sess.user_id, group.id);
+        }
     }
 
     *state.cipher.write().await = Some(cipher);
@@ -306,7 +313,8 @@ pub async fn unlock_group(
     let _ = state.persist_settings().await;
 
     let _ = state.sync_from_remote(group.id).await;
-    if !state.settings.read().await.use_mock_printer {
+    let use_mock = state.settings.read().await.use_mock_printer;
+    if !use_mock {
         state.restart_printer_monitor(app.clone()).await;
     }
     let snap = state.snapshot().await;
@@ -358,7 +366,8 @@ pub async fn switch_group(
 
     state.try_auto_unlock_active_group().await;
     let _ = state.sync_from_remote(target.id).await;
-    if !state.settings.read().await.use_mock_printer {
+    let use_mock = state.settings.read().await.use_mock_printer;
+    if !use_mock {
         state.restart_printer_monitor(app.clone()).await;
     }
 
@@ -376,7 +385,8 @@ pub async fn sync_now(
         .flush_offline_queue_once()
         .await
         .map_err(|e| e.to_string())?;
-    if let Some(group) = state.active_group.read().await.clone() {
+    let group_opt = state.active_group.read().await.clone();
+    if let Some(group) = group_opt {
         state
             .sync_from_remote(group.id)
             .await
@@ -1429,7 +1439,8 @@ pub async fn test_anycubic_cloud_connection(
     .map_err(|_| "Timeout connessione Anycubic Cloud (25s): controlla rete o token.".to_string())?;
     if report.ok && !report.printers.is_empty() {
         *state.cloud_printers.write().await = report.printers.clone();
-        if let Some(group) = state.active_group.read().await.clone() {
+        let group_opt = state.active_group.read().await.clone();
+        if let Some(group) = group_opt {
             let selected = group.selected_printer_id.as_deref();
             if let Some(p) = selected
                 .and_then(|id| report.printers.iter().find(|x| x.id == id))
@@ -1620,7 +1631,8 @@ pub async fn save_settings(
     state.persist_settings().await.map_err(|e| e.to_string())?;
 
     if prev.history_since_ts != merged.history_since_ts {
-        if let Some(group) = state.active_group.read().await.clone() {
+        let group_opt = state.active_group.read().await.clone();
+        if let Some(group) = group_opt {
             let supa = state.supabase.read().await.clone();
             if let Ok(updated) = supa
                 .set_group_history_since(group.id, merged.history_since_ts)
