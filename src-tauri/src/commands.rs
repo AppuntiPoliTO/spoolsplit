@@ -8,14 +8,16 @@ use crate::core::spool_engine::{
 };
 use crate::lifecycle::slicer_watcher::discover_slicer_path;
 use crate::printer::anycubic_cloud::{AnycubicPrinterSummary, CloudDiagnosticReport};
-use crate::printer::kobra_lan::KobraLanClient;
-use crate::state::{set_autostart_enabled as apply_autostart, AppSettings, AppState, BootstrapSnapshot};
-use crate::supabase_sync::client::RecordUsageRpcPayload;
+use crate::state::{
+    set_autostart_enabled as apply_autostart, AppSettings, AppState, BootstrapSnapshot,
+    DecryptedLogEntry,
+};
+use crate::supabase_sync::client::{GroupRecord, RecordUsageRpcPayload, SupabaseClient};
+use crate::supabase_sync::offline_queue::OfflineQueue;
 use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::Ordering;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tracing::error;
 use uuid::Uuid;
@@ -150,6 +152,65 @@ pub async fn create_group(
     Ok(snap)
 }
 
+async fn verify_or_upgrade_group_canary(
+    supa: &SupabaseClient,
+    offline_queue: &OfflineQueue,
+    cipher: &GroupCipher,
+    mut group: GroupRecord,
+) -> Result<GroupRecord, String> {
+    if let (Some(canary_b64), Some(nonce_b64)) =
+        (group.key_canary.as_deref(), group.key_canary_nonce.as_deref())
+    {
+        cipher
+            .verify_canary(group.id, canary_b64, nonce_b64)
+            .map_err(|e| e.to_string())?;
+        return Ok(group);
+    }
+
+    // Legacy group without canary: validate against an existing encrypted log or token BEFORE setting canary
+    let existing_logs = match supa.fetch_encrypted_logs(group.id).await {
+        Ok(rows) => rows,
+        Err(_) => offline_queue.load_cached_logs(group.id).unwrap_or_default(),
+    };
+    if let Some(sample) = existing_logs.first() {
+        let aad = format!("{}:{}", sample.group_id, sample.spool_id);
+        let blob = crate::core::crypto::EncryptedBlob {
+            ciphertext_b64: sample.encrypted_payload.clone(),
+            nonce_b64: sample.nonce.clone(),
+        };
+        cipher
+            .decrypt_json::<PrintLogPayload>(&blob, aad.as_bytes())
+            .map_err(|_| {
+                "Passphrase errata: impossibile decifrare i log esistenti del gruppo.".to_string()
+            })?;
+    } else if let (Some(enc_tok), Some(tok_nonce)) = (
+        group.encrypted_anycubic_token.as_ref(),
+        group.anycubic_token_nonce.as_ref(),
+    ) {
+        let aad = format!("{}:anycubic_token", group.id);
+        let blob = crate::core::crypto::EncryptedBlob {
+            ciphertext_b64: enc_tok.clone(),
+            nonce_b64: tok_nonce.clone(),
+        };
+        cipher
+            .decrypt_json::<AnycubicTokenSecret>(&blob, aad.as_bytes())
+            .map_err(|_| {
+                "Passphrase errata: impossibile decifrare il token Anycubic del gruppo."
+                    .to_string()
+            })?;
+    }
+
+    if let Ok(canary) = cipher.create_canary(group.id) {
+        if let Ok(updated) = supa
+            .set_group_key_canary(group.id, &canary.ciphertext_b64, &canary.nonce_b64)
+            .await
+        {
+            group = updated;
+        }
+    }
+    Ok(group)
+}
+
 #[tauri::command]
 pub async fn join_group(
     app: AppHandle,
@@ -160,7 +221,7 @@ pub async fn join_group(
     remember_key: Option<bool>,
 ) -> Result<BootstrapSnapshot, String> {
     let supa = state.supabase.read().await.clone();
-    let mut group = supa
+    let group = supa
         .join_group(&invite_code, &display_name)
         .await
         .map_err(|e| e.to_string())?;
@@ -171,21 +232,7 @@ pub async fn join_group(
 
     let cipher =
         GroupCipher::derive_key(&passphrase, &group.kdf_salt).map_err(|e| e.to_string())?;
-
-    if let (Some(canary_b64), Some(nonce_b64)) =
-        (group.key_canary.as_deref(), group.key_canary_nonce.as_deref())
-    {
-        cipher
-            .verify_canary(group.id, canary_b64, nonce_b64)
-            .map_err(|e| e.to_string())?;
-    } else if let Ok(canary) = cipher.create_canary(group.id) {
-        if let Ok(updated) = supa
-            .set_group_key_canary(group.id, &canary.ciphertext_b64, &canary.nonce_b64)
-            .await
-        {
-            group = updated;
-        }
-    }
+    let group = verify_or_upgrade_group_canary(&supa, &state.offline_queue, &cipher, group).await?;
 
     if let Some(remember) = remember_key {
         state.settings.write().await.remember_group_key = remember;
@@ -226,7 +273,7 @@ pub async fn unlock_group(
     remember_key: Option<bool>,
 ) -> Result<BootstrapSnapshot, String> {
     let groups = state.groups.read().await.clone();
-    let mut group = groups
+    let group = groups
         .into_iter()
         .find(|g| g.id == group_id)
         .ok_or_else(|| "Gruppo non trovato".to_string())?;
@@ -235,58 +282,7 @@ pub async fn unlock_group(
         GroupCipher::derive_key(&passphrase, &group.kdf_salt).map_err(|e| e.to_string())?;
     let supa = state.supabase.read().await.clone();
 
-    if let (Some(canary_b64), Some(nonce_b64)) =
-        (group.key_canary.as_deref(), group.key_canary_nonce.as_deref())
-    {
-        cipher
-            .verify_canary(group.id, canary_b64, nonce_b64)
-            .map_err(|e| e.to_string())?;
-    } else {
-        // Legacy group without canary: validate against an existing encrypted log if present, then lazily upgrade canary
-        let existing_logs = match supa.fetch_encrypted_logs(group.id).await {
-            Ok(rows) => rows,
-            Err(_) => state
-                .offline_queue
-                .load_cached_logs(group.id)
-                .unwrap_or_default(),
-        };
-        if let Some(sample) = existing_logs.first() {
-            let aad = format!("{}:{}", sample.group_id, sample.spool_id);
-            let blob = crate::core::crypto::EncryptedBlob {
-                ciphertext_b64: sample.encrypted_payload.clone(),
-                nonce_b64: sample.nonce.clone(),
-            };
-            cipher
-                .decrypt_json::<PrintLogPayload>(&blob, aad.as_bytes())
-                .map_err(|_| {
-                    "Passphrase errata: impossibile decifrare i log esistenti del gruppo."
-                        .to_string()
-                })?;
-        } else if let (Some(enc_tok), Some(tok_nonce)) = (
-            group.encrypted_anycubic_token.as_ref(),
-            group.anycubic_token_nonce.as_ref(),
-        ) {
-            let aad = format!("{}:anycubic_token", group.id);
-            let blob = crate::core::crypto::EncryptedBlob {
-                ciphertext_b64: enc_tok.clone(),
-                nonce_b64: tok_nonce.clone(),
-            };
-            cipher
-                .decrypt_json::<AnycubicTokenSecret>(&blob, aad.as_bytes())
-                .map_err(|_| {
-                    "Passphrase errata: impossibile decifrare il token Anycubic del gruppo."
-                        .to_string()
-                })?;
-        }
-        if let Ok(canary) = cipher.create_canary(group.id) {
-            if let Ok(updated) = supa
-                .set_group_key_canary(group.id, &canary.ciphertext_b64, &canary.nonce_b64)
-                .await
-            {
-                group = updated;
-            }
-        }
-    }
+    let group = verify_or_upgrade_group_canary(&supa, &state.offline_queue, &cipher, group).await?;
 
     if let Some(remember) = remember_key {
         state.settings.write().await.remember_group_key = remember;
@@ -406,7 +402,13 @@ pub async fn create_spool(
     actual_remaining_grams: Option<f64>,
     split_mode: Option<SplitAllocationMode>,
     needs_setup: Option<bool>,
+    cost_eur: Option<f64>,
 ) -> Result<BootstrapSnapshot, String> {
+    if let Some(c) = cost_eur {
+        if !c.is_finite() || c < 0.0 || c > 10_000.0 {
+            return Err("Costo bobina non valido".to_string());
+        }
+    }
     let group = state
         .active_group
         .read()
@@ -457,6 +459,7 @@ pub async fn create_spool(
         "manual",
         needs_setup.unwrap_or(false),
         partner_reserved,
+        cost_eur.map(round2),
     )
     .await
     .map_err(|e| e.to_string())?;
@@ -527,7 +530,13 @@ pub async fn update_spool_details(
     ace_slot: Option<u8>,
     low_threshold_grams: f64,
     needs_setup: Option<bool>,
+    cost_eur: Option<f64>,
 ) -> Result<BootstrapSnapshot, String> {
+    if let Some(c) = cost_eur {
+        if !c.is_finite() || c < 0.0 || c > 10_000.0 {
+            return Err("Costo bobina non valido".to_string());
+        }
+    }
     let group = state
         .active_group
         .read()
@@ -557,6 +566,7 @@ pub async fn update_spool_details(
         initial_total_grams,
         low_threshold_grams,
         needs_setup.unwrap_or(false),
+        cost_eur.map(round2),
     )
     .await
     .map_err(|e| e.to_string())?;
@@ -607,6 +617,17 @@ pub async fn calibrate_spool(
         .find(|m| m.user_id != sess.user_id)
         .map(|m| m.user_id);
 
+    let spools_snapshot = state.spools.read().await.clone();
+    let existing_spool = spools_snapshot.iter().find(|s| s.id == spool_id).cloned();
+    let preserve_initial = existing_spool
+        .as_ref()
+        .map(|s| !s.needs_setup)
+        .unwrap_or(true);
+    let prev_total: f64 = existing_spool
+        .as_ref()
+        .map(|s| s.total_remaining_grams())
+        .unwrap_or(0.0);
+
     let (quotas, partner_reserved) = build_partial_split_quotas(
         nominal_total_grams,
         actual_remaining_grams,
@@ -616,14 +637,35 @@ pub async fn calibrate_spool(
         partner_uid,
     );
 
+    let delta_total = round2(prev_total - actual_remaining_grams);
+    let undo_deductions: Vec<UserDeduction> = quotas
+        .iter()
+        .filter_map(|q| {
+            let prev_rem = existing_spool
+                .as_ref()
+                .and_then(|s| s.quota_for_user(q.user_id))
+                .map(|pq| pq.remaining_grams)
+                .unwrap_or(0.0);
+            let d = round2(prev_rem - q.remaining_grams);
+            if d.abs() > 0.001 {
+                Some(UserDeduction {
+                    user_id: q.user_id,
+                    grams: d,
+                })
+            } else {
+                None
+            }
+        })
+        .collect();
+
     let log_id = Uuid::new_v4();
     let payload = PrintLogPayload {
         filename: "Calibrazione bobina".to_string(),
         total_layers: 0,
         stopped_at_layer: None,
         slot_breakdown_grams: BTreeMap::new(),
-        expected_grams: round2(actual_remaining_grams),
-        actual_grams: round2(actual_remaining_grams),
+        expected_grams: delta_total,
+        actual_grams: delta_total,
         saved_grams: 0.0,
         assignment: match split_mode {
             SplitAllocationMode::AllMine => PrintAssignment::SelfUser,
@@ -636,10 +678,15 @@ pub async fn calibrate_spool(
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| {
                 format!(
-                    "Calibrata a {:.1}g residui su {:.0}g nominali",
-                    actual_remaining_grams, nominal_total_grams
+                    "Calibrata da {:.1}g a {:.1}g residui (su {:.0}g nominali)",
+                    prev_total, actual_remaining_grams, nominal_total_grams
                 )
             }),
+        undo_deductions: if undo_deductions.is_empty() {
+            None
+        } else {
+            Some(undo_deductions)
+        },
     };
     let aad = format!("{}:{}", group.id, spool_id);
     let blob = cipher
@@ -655,6 +702,7 @@ pub async fn calibrate_spool(
         Some(log_id),
         Some(&blob.ciphertext_b64),
         Some(&blob.nonce_b64),
+        preserve_initial,
     )
     .await
     .map_err(|e| e.to_string())?;
@@ -738,6 +786,17 @@ pub async fn settle_friend_balance(
             .map(|m| m.display_name.as_str())
             .unwrap_or("Amico");
 
+        let settle_deductions = vec![
+            UserDeduction {
+                user_id: debt.debtor_user_id,
+                grams: -settle_amount,
+            },
+            UserDeduction {
+                user_id: debt.creditor_user_id,
+                grams: settle_amount,
+            },
+        ];
+
         let payload = PrintLogPayload {
             filename: "Compensazione quota".to_string(),
             total_layers: 0,
@@ -752,6 +811,7 @@ pub async fn settle_friend_balance(
                 "{debtor_name} compensa {:.1}g verso {creditor_name}",
                 settle_amount
             ),
+            undo_deductions: Some(settle_deductions.clone()),
         };
         let aad = format!("{}:{}", group.id, debt.spool_id);
         let blob = cipher
@@ -766,16 +826,7 @@ pub async fn settle_friend_balance(
             p_grams_deducted: 0.0,
             p_encrypted_payload: blob.ciphertext_b64,
             p_nonce: blob.nonce_b64,
-            p_deductions: vec![
-                UserDeduction {
-                    user_id: debt.debtor_user_id,
-                    grams: -settle_amount,
-                },
-                UserDeduction {
-                    user_id: debt.creditor_user_id,
-                    grams: settle_amount,
-                },
-            ],
+            p_deductions: settle_deductions,
             p_cloud_project_id: None,
         };
         state
@@ -810,6 +861,102 @@ pub async fn adjust_spool_manual(
     grams_delta_deduct: f64,
     notes: String,
 ) -> Result<BootstrapSnapshot, String> {
+    if !grams_delta_deduct.is_finite()
+        || grams_delta_deduct.abs() <= 0.001
+        || grams_delta_deduct.abs() > 50_000.0
+    {
+        return Err("Inserisci un valore valido in grammi (diverso da 0, max 50000g).".to_string());
+    }
+    let delta = round2(grams_delta_deduct);
+    let group = state
+        .active_group
+        .read()
+        .await
+        .clone()
+        .ok_or_else(|| "Nessun gruppo attivo".to_string())?;
+    let sess = state
+        .session
+        .read()
+        .await
+        .clone()
+        .ok_or_else(|| "Non autenticato".to_string())?;
+    let cipher = state
+        .cipher
+        .read()
+        .await
+        .clone()
+        .ok_or_else(|| "Sblocca prima il gruppo con la passphrase".to_string())?;
+
+    let assignment = if target_user_id == sess.user_id {
+        PrintAssignment::SelfUser
+    } else {
+        PrintAssignment::PartnerUser
+    };
+    let deductions = vec![UserDeduction {
+        user_id: target_user_id,
+        grams: delta,
+    }];
+
+    let payload = PrintLogPayload {
+        filename: "Rettifica manuale".to_string(),
+        total_layers: 0,
+        stopped_at_layer: None,
+        slot_breakdown_grams: BTreeMap::new(),
+        expected_grams: delta,
+        actual_grams: delta,
+        saved_grams: 0.0,
+        assignment,
+        stop_reason: "Rettifica manuale".to_string(),
+        notes,
+        undo_deductions: Some(deductions.clone()),
+    };
+
+    let aad = format!("{}:{}", group.id, spool_id);
+    let blob = cipher
+        .encrypt_json(&payload, aad.as_bytes())
+        .map_err(|e| e.to_string())?;
+
+    let rpc = RecordUsageRpcPayload {
+        p_log_id: Uuid::new_v4(),
+        p_group_id: group.id,
+        p_spool_id: spool_id,
+        p_status: PrintLogStatus::ManualAdjustment.as_db_str().to_string(),
+        p_grams_deducted: delta,
+        p_encrypted_payload: blob.ciphertext_b64,
+        p_nonce: blob.nonce_b64,
+        p_deductions: deductions,
+        p_cloud_project_id: None,
+    };
+
+    state
+        .offline_queue
+        .enqueue_usage(&rpc)
+        .map_err(|e| e.to_string())?;
+
+    // Optimistic local update so UI reflects adjustment immediately even when offline
+    {
+        let mut spools_guard = state.spools.write().await;
+        if let Some(s) = spools_guard.iter_mut().find(|s| s.id == spool_id) {
+            if let Some(q) = s.quotas.iter_mut().find(|q| q.user_id == target_user_id) {
+                q.remaining_grams = round2(q.remaining_grams - delta);
+            }
+        }
+    }
+
+    let _ = state.flush_offline_queue_once().await;
+    let _ = state.sync_from_remote(group.id).await;
+    let _ = state.recompute_pre_print_warnings().await;
+    let snap = state.snapshot().await;
+    let _ = app.emit("state:updated", &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn undo_print_log(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    log_id: Uuid,
+) -> Result<BootstrapSnapshot, String> {
     let group = state
         .active_group
         .read()
@@ -823,48 +970,262 @@ pub async fn adjust_spool_manual(
         .clone()
         .ok_or_else(|| "Sblocca prima il gruppo con la passphrase".to_string())?;
 
-    let payload = PrintLogPayload {
-        filename: "Rettifica manuale".to_string(),
+    let logs = state.logs.read().await.clone();
+    if logs.iter().any(|l| l.reverted_log_id == Some(log_id)) {
+        return Err("Questo log è già stato annullato.".to_string());
+    }
+    let target = logs
+        .into_iter()
+        .find(|l| l.id == log_id)
+        .ok_or_else(|| "Log non trovato".to_string())?;
+    if target.reverted_log_id.is_some() {
+        return Err("Non puoi annullare un log di annullamento.".to_string());
+    }
+    let payload = target
+        .payload
+        .ok_or_else(|| "Impossibile annullare un log non decifrato.".to_string())?;
+
+    let members = state.group_members.read().await.clone();
+    let partner_uid = members
+        .iter()
+        .find(|m| m.user_id != target.user_id)
+        .map(|m| m.user_id);
+
+    let orig_deductions: Vec<UserDeduction> = if let Some(d) = payload.undo_deductions.clone() {
+        d
+    } else if target.grams_deducted.abs() > 0.001 {
+        crate::core::spool_engine::split_user_deductions(
+            target.grams_deducted,
+            payload.assignment,
+            target.user_id,
+            partner_uid,
+        )
+    } else {
+        return Err("Questo vecchio log non contiene i dettagli per l'annullamento automatico.".to_string());
+    };
+
+    let reverse_deductions: Vec<UserDeduction> = orig_deductions
+        .iter()
+        .map(|d| UserDeduction {
+            user_id: d.user_id,
+            grams: round2(-d.grams),
+        })
+        .collect();
+    let grams_delta = round2(-target.grams_deducted);
+
+    let undo_payload = PrintLogPayload {
+        filename: format!("Annulla: {}", payload.filename),
         total_layers: 0,
         stopped_at_layer: None,
         slot_breakdown_grams: BTreeMap::new(),
-        expected_grams: grams_delta_deduct,
-        actual_grams: grams_delta_deduct,
+        expected_grams: grams_delta,
+        actual_grams: grams_delta,
         saved_grams: 0.0,
-        assignment: PrintAssignment::SelfUser,
-        stop_reason: "Rettifica manuale".to_string(),
-        notes,
+        assignment: payload.assignment,
+        stop_reason: "Annullamento / Undo operazione".to_string(),
+        notes: format!("Ripristino operazione {}", target.id),
+        undo_deductions: Some(reverse_deductions.clone()),
     };
 
-    let aad = format!("{}:{}", group.id, spool_id);
+    let aad = format!("{}:{}", group.id, target.spool_id);
     let blob = cipher
-        .encrypt_json(&payload, aad.as_bytes())
+        .encrypt_json(&undo_payload, aad.as_bytes())
         .map_err(|e| e.to_string())?;
 
-    let rpc = RecordUsageRpcPayload {
-        p_log_id: Uuid::new_v4(),
-        p_group_id: group.id,
-        p_spool_id: spool_id,
-        p_status: PrintLogStatus::ManualAdjustment.as_db_str().to_string(),
-        p_grams_deducted: grams_delta_deduct,
-        p_encrypted_payload: blob.ciphertext_b64,
-        p_nonce: blob.nonce_b64,
-        p_deductions: vec![UserDeduction {
-            user_id: target_user_id,
-            grams: grams_delta_deduct,
-        }],
-        p_cloud_project_id: None,
-    };
+    let supa = state.supabase.read().await.clone();
+    supa.undo_print_log(
+        Uuid::new_v4(),
+        target.id,
+        group.id,
+        target.spool_id,
+        grams_delta,
+        &blob.ciphertext_b64,
+        &blob.nonce_b64,
+        &reverse_deductions,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
 
     state
-        .offline_queue
-        .enqueue_usage(&rpc)
+        .sync_from_remote(group.id)
+        .await
         .map_err(|e| e.to_string())?;
-    let _ = state.flush_offline_queue_once().await;
-    let _ = state.sync_from_remote(group.id).await;
+    let _ = state.recompute_pre_print_warnings().await;
     let snap = state.snapshot().await;
     let _ = app.emit("state:updated", &snap);
     Ok(snap)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn replace_ace_spool(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    old_spool_id: Uuid,
+    name: String,
+    material: String,
+    color_hex: String,
+    initial_total_grams: f64,
+    low_threshold_grams: f64,
+    my_initial_grams: Option<f64>,
+    actual_remaining_grams: Option<f64>,
+    split_mode: Option<SplitAllocationMode>,
+    cost_eur: Option<f64>,
+) -> Result<BootstrapSnapshot, String> {
+    if let Some(c) = cost_eur {
+        if !c.is_finite() || c < 0.0 || c > 10_000.0 {
+            return Err("Costo bobina non valido".to_string());
+        }
+    }
+    let group = state
+        .active_group
+        .read()
+        .await
+        .clone()
+        .ok_or_else(|| "Nessun gruppo attivo".to_string())?;
+    let sess = state
+        .session
+        .read()
+        .await
+        .clone()
+        .ok_or_else(|| "Non autenticato".to_string())?;
+
+    let spools = state.spools.read().await.clone();
+    let old_spool = spools
+        .into_iter()
+        .find(|s| s.id == old_spool_id)
+        .ok_or_else(|| "Bobina precedente non trovata".to_string())?;
+    let target_slot = old_spool.ace_slot.or(old_spool.last_ace_slot);
+
+    let supa = state.supabase.read().await.clone();
+    if old_spool.ace_slot.is_some() {
+        supa.move_spool_slot(old_spool_id, None)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    supa.update_spool_threshold_and_archived(old_spool_id, old_spool.low_threshold_grams, true)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let members = state.group_members.read().await.clone();
+    let partner_uid = members
+        .iter()
+        .find(|m| m.user_id != sess.user_id)
+        .map(|m| m.user_id);
+
+    let actual_rem = actual_remaining_grams.unwrap_or(initial_total_grams).max(0.0);
+    let mode = split_mode.unwrap_or_else(|| {
+        if my_initial_grams.is_some() {
+            SplitAllocationMode::Custom
+        } else {
+            SplitAllocationMode::Split5050
+        }
+    });
+    let (quotas, partner_reserved) = build_partial_split_quotas(
+        initial_total_grams,
+        actual_rem,
+        mode,
+        my_initial_grams,
+        sess.user_id,
+        partner_uid,
+    );
+
+    supa.create_spool_with_quotas(
+        group.id,
+        &name,
+        &material,
+        &color_hex,
+        initial_total_grams,
+        target_slot,
+        low_threshold_grams,
+        &quotas,
+        None,
+        "manual",
+        false,
+        partner_reserved,
+        cost_eur.map(round2),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    state
+        .sync_from_remote(group.id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let _ = state.recompute_pre_print_warnings().await;
+    let snap = state.snapshot().await;
+    let _ = app.emit("state:updated", &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn fetch_logs_page(
+    state: State<'_, AppState>,
+    offset: usize,
+    limit: usize,
+) -> Result<Vec<DecryptedLogEntry>, String> {
+    let group = state
+        .active_group
+        .read()
+        .await
+        .clone()
+        .ok_or_else(|| "Nessun gruppo attivo".to_string())?;
+    let supa = state.supabase.read().await.clone();
+    let rows = supa
+        .fetch_encrypted_logs_paginated(group.id, limit, offset)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let cipher_opt = state.cipher.read().await.clone();
+    let members = state.group_members.read().await.clone();
+    let spools = state.spools.read().await.clone();
+
+    let mut entries = Vec::with_capacity(rows.len());
+    for row in rows {
+        let spool_name = spools
+            .iter()
+            .find(|s| s.id == row.spool_id)
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| "Bobina".to_string());
+        let user_display_name = members
+            .iter()
+            .find(|m| m.user_id == row.user_id)
+            .map(|m| m.display_name.clone())
+            .unwrap_or_else(|| "Utente".to_string());
+
+        let (payload, decrypt_error) = match &cipher_opt {
+            Some(cipher) => {
+                let aad = format!("{}:{}", row.group_id, row.spool_id);
+                let blob = crate::core::crypto::EncryptedBlob {
+                    ciphertext_b64: row.encrypted_payload.clone(),
+                    nonce_b64: row.nonce.clone(),
+                };
+                match cipher.decrypt_json::<PrintLogPayload>(&blob, aad.as_bytes()) {
+                    Ok(p) => (Some(p), None),
+                    Err(e) => (None, Some(e.to_string())),
+                }
+            }
+            None => (
+                None,
+                Some("Inserisci la passphrase condivisa per decifrare".to_string()),
+            ),
+        };
+
+        entries.push(DecryptedLogEntry {
+            id: row.id,
+            spool_id: row.spool_id,
+            spool_name,
+            user_id: row.user_id,
+            user_display_name,
+            status: row.status,
+            grams_deducted: row.grams_deducted,
+            reverted_log_id: row.reverted_log_id,
+            created_at: row.created_at,
+            payload,
+            decrypt_error,
+        });
+    }
+    Ok(entries)
 }
 
 #[tauri::command]
@@ -1220,13 +1581,26 @@ pub async fn save_settings(
     new_settings: AppSettings,
 ) -> Result<BootstrapSnapshot, String> {
     let prev = state.settings.read().await.clone();
-    *state.settings.write().await = new_settings.clone();
+    let mut merged = new_settings.clone();
+    if merged.telegram_chat_id.is_none() && prev.telegram_chat_id.is_some() {
+        merged.telegram_chat_id = prev.telegram_chat_id;
+    }
+    *state.settings.write().await = merged.clone();
     state.persist_settings().await.map_err(|e| e.to_string())?;
 
-    if prev.use_mock_printer != new_settings.use_mock_printer
-        || prev.kobra_ip != new_settings.kobra_ip
-        || prev.allow_self_signed_tls != new_settings.allow_self_signed_tls
-    {
+    if prev.history_since_ts != merged.history_since_ts {
+        if let Some(group) = state.active_group.read().await.clone() {
+            let supa = state.supabase.read().await.clone();
+            if let Ok(updated) = supa
+                .set_group_history_since(group.id, merged.history_since_ts)
+                .await
+            {
+                *state.active_group.write().await = Some(updated);
+            }
+        }
+    }
+
+    if prev.use_mock_printer != merged.use_mock_printer {
         state.restart_printer_monitor(app.clone()).await;
     }
 
@@ -1254,26 +1628,116 @@ pub async fn launch_slicer_now(state: State<'_, AppState>) -> Result<(), String>
 }
 
 #[tauri::command]
-pub async fn test_kobra_handshake(state: State<'_, AppState>) -> Result<String, String> {
-    let settings = state.settings.read().await.clone();
-    let client = KobraLanClient::new(
-        settings.kobra_ip,
-        settings.allow_self_signed_tls,
-        state.trace_enabled.clone(),
-        state.trace_buffer.clone(),
-    );
-    client.test_handshake().await.map_err(|e| e.to_string())
+pub async fn fetch_cloud_history(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<BootstrapSnapshot, String> {
+    state
+        .refresh_cloud_history()
+        .await
+        .map_err(|e| e.to_string())?;
+    let snap = state.snapshot().await;
+    let _ = app.emit("state:updated", &snap);
+    Ok(snap)
 }
 
 #[tauri::command]
-pub async fn set_mqtt_trace(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
-    state.trace_enabled.store(enabled, Ordering::Relaxed);
+pub async fn import_cloud_project(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    project_id: String,
+    assignment: PrintAssignment,
+    spool_id: Option<String>,
+) -> Result<BootstrapSnapshot, String> {
+    let parsed_spool = match spool_id {
+        Some(s) if !s.trim().is_empty() => {
+            Some(Uuid::parse_str(s.trim()).map_err(|e| e.to_string())?)
+        }
+        _ => None,
+    };
+    state
+        .import_cloud_project(&project_id, assignment, parsed_spool)
+        .await
+        .map_err(|e| e.to_string())?;
+    let snap = state.snapshot().await;
+    let _ = app.emit("state:updated", &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn dismiss_cloud_project(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<BootstrapSnapshot, String> {
+    state
+        .dismiss_cloud_project(&project_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let snap = state.snapshot().await;
+    let _ = app.emit("state:updated", &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn set_group_history_since(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    since_ts: i64,
+) -> Result<BootstrapSnapshot, String> {
+    let group = state
+        .active_group
+        .read()
+        .await
+        .clone()
+        .ok_or_else(|| "Nessun gruppo attivo".to_string())?;
+    let supa = state.supabase.read().await.clone();
+    let updated = supa
+        .set_group_history_since(group.id, since_ts)
+        .await
+        .map_err(|e| e.to_string())?;
+    *state.active_group.write().await = Some(updated);
+    state.settings.write().await.history_since_ts = since_ts;
+    let _ = state.persist_settings().await;
+    let _ = state.refresh_cloud_history().await;
+    let snap = state.snapshot().await;
+    let _ = app.emit("state:updated", &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn check_for_updates(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<crate::updater::UpdateInfo, String> {
+    let info = crate::updater::check_github_update()
+        .await
+        .map_err(|e| e.to_string())?;
+    *state.available_update.write().await = Some(info.clone());
+    let snap = state.snapshot().await;
+    let _ = app.emit("state:updated", &snap);
+    Ok(info)
+}
+
+#[tauri::command]
+pub async fn install_app_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let info = state
+        .available_update
+        .read()
+        .await
+        .clone()
+        .ok_or_else(|| "Controlla prima gli aggiornamenti".to_string())?;
+    let url = info
+        .download_url
+        .ok_or_else(|| "Nessun installer .exe trovato nella release GitHub".to_string())?;
+    crate::updater::download_and_launch_installer(&url)
+        .await
+        .map_err(|e| e.to_string())?;
+    app.exit(0);
     Ok(())
-}
-
-#[tauri::command]
-pub async fn get_mqtt_trace(state: State<'_, AppState>) -> Result<Vec<String>, String> {
-    Ok(state.trace_buffer.read().await.iter().cloned().collect())
 }
 
 #[tauri::command]
@@ -1358,4 +1822,112 @@ pub async fn mock_cancel_now(state: State<'_, AppState>) -> Result<(), String> {
 pub async fn mock_reset_idle(state: State<'_, AppState>) -> Result<(), String> {
     state.mock_controller.reset_idle().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn legacy_group_join_rejects_wrong_passphrase_before_setting_canary() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let group_id = Uuid::new_v4();
+        let spool_id = Uuid::new_v4();
+        let user_id = Uuid::new_v4();
+        let salt = GroupCipher::generate_kdf_salt();
+        let owner_cipher = GroupCipher::derive_key("passphrase-corretta", &salt).unwrap();
+        let payload = PrintLogPayload {
+            filename: "test.gcode".to_string(),
+            total_layers: 10,
+            stopped_at_layer: None,
+            slot_breakdown_grams: BTreeMap::new(),
+            expected_grams: 12.0,
+            actual_grams: 12.0,
+            saved_grams: 0.0,
+            assignment: PrintAssignment::SelfUser,
+            stop_reason: "Completata".to_string(),
+            notes: String::new(),
+            undo_deductions: None,
+        };
+        let aad = format!("{group_id}:{spool_id}");
+        let blob = owner_cipher.encrypt_json(&payload, aad.as_bytes()).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let canary_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let canary_called_ref = canary_called.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.contains("set_group_key_canary") {
+                    canary_called_ref.store(true, std::sync::atomic::Ordering::SeqCst);
+                    "{}".to_string()
+                } else {
+                    serde_json::json!([{
+                        "id": Uuid::new_v4(),
+                        "group_id": group_id,
+                        "spool_id": spool_id,
+                        "user_id": user_id,
+                        "status": "completed",
+                        "grams_deducted": 12.0,
+                        "encrypted_payload": blob.ciphertext_b64,
+                        "nonce": blob.nonce_b64,
+                        "cloud_project_id": null,
+                        "reverted_log_id": null,
+                        "created_at": chrono::Utc::now().to_rfc3339()
+                    }])
+                    .to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let supa = SupabaseClient::new(Some(format!("http://{addr}")), None).unwrap();
+        supa.set_session(Some(crate::supabase_sync::client::AuthSession {
+            access_token: "eyJhbGciOiJIUzI1NiJ9.valid.sig".to_string(),
+            refresh_token: "ref".to_string(),
+            expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+            user_id,
+            email: "friend@example.com".to_string(),
+        }))
+        .await;
+
+        let tmp = std::env::temp_dir().join(format!("spoolsplit_legacy_{}.db", Uuid::new_v4()));
+        let queue = OfflineQueue::open_at(&tmp).unwrap();
+        let legacy_group = GroupRecord {
+            id: group_id,
+            name: "Legacy".to_string(),
+            invite_code: "LEG12345".to_string(),
+            kdf_salt: salt,
+            key_canary: None,
+            key_canary_nonce: None,
+            created_by: user_id,
+            created_at: chrono::Utc::now(),
+            encrypted_anycubic_token: None,
+            anycubic_token_nonce: None,
+            anycubic_token_updated_at: None,
+            selected_printer_id: None,
+            connected_printer_name: None,
+            connected_printer_online: false,
+            ace_slots_snapshot: vec![],
+            dismissed_cloud_ids: vec![],
+            history_since_ts: 1_796_922_045,
+        };
+
+        let wrong_cipher = GroupCipher::derive_key("passphrase-sbagliata", &legacy_group.kdf_salt).unwrap();
+        let err = verify_or_upgrade_group_canary(&supa, &queue, &wrong_cipher, legacy_group).await;
+        assert!(err.is_err());
+        assert!(!canary_called.load(std::sync::atomic::Ordering::SeqCst));
+        let _ = std::fs::remove_file(tmp);
+    }
 }

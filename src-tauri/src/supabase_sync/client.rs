@@ -1,8 +1,8 @@
 use crate::core::spool_engine::{QuotaInitSpec, Spool, SpoolQuota, UserDeduction};
-use crate::printer::anycubic_cloud::AceSlotReading;
+use crate::printer::anycubic_cloud::{AceSlotReading, DEFAULT_HISTORY_SINCE_TS};
 use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE};
+use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::future::Future;
@@ -38,6 +38,10 @@ pub struct AuthSession {
     pub email: String,
 }
 
+fn default_history_since_ts() -> i64 {
+    DEFAULT_HISTORY_SINCE_TS
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GroupRecord {
     pub id: Uuid,
@@ -64,6 +68,10 @@ pub struct GroupRecord {
     pub connected_printer_online: bool,
     #[serde(default)]
     pub ace_slots_snapshot: Vec<AceSlotReading>,
+    #[serde(default)]
+    pub dismissed_cloud_ids: Vec<String>,
+    #[serde(default = "default_history_since_ts")]
+    pub history_since_ts: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -115,6 +123,8 @@ pub struct EncryptedLogRow {
     pub nonce: String,
     #[serde(default)]
     pub cloud_project_id: Option<String>,
+    #[serde(default)]
+    pub reverted_log_id: Option<Uuid>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -175,6 +185,8 @@ struct RawSpoolRow {
     needs_setup: bool,
     #[serde(default)]
     partner_reserved_remaining: Option<f64>,
+    #[serde(default)]
+    cost_eur: Option<f64>,
     updated_at: DateTime<Utc>,
     spool_quotas: Vec<RawQuotaRow>,
 }
@@ -269,7 +281,7 @@ impl SupabaseClient {
         let mut headers = self.public_headers()?;
         let bearer = format!("Bearer {}", jwt_access_token);
         headers.insert(
-            "Authorization",
+            AUTHORIZATION,
             HeaderValue::from_str(&bearer).context("Token JWT malformato")?,
         );
         Ok(headers)
@@ -487,7 +499,7 @@ impl SupabaseClient {
     pub async fn fetch_user_groups(&self) -> Result<Vec<GroupRecord>> {
         let sess = self.ensure_valid_jwt().await?;
         let url = format!(
-            "{}/rest/v1/groups?select=id,name,invite_code,kdf_salt,key_canary,key_canary_nonce,created_by,created_at,encrypted_anycubic_token,anycubic_token_nonce,anycubic_token_updated_at,selected_printer_id,connected_printer_name,connected_printer_online,ace_slots_snapshot&order=created_at.asc",
+            "{}/rest/v1/groups?select=id,name,invite_code,kdf_salt,key_canary,key_canary_nonce,created_by,created_at,encrypted_anycubic_token,anycubic_token_nonce,anycubic_token_updated_at,selected_printer_id,connected_printer_name,connected_printer_online,ace_slots_snapshot,dismissed_cloud_ids,history_since_ts&order=created_at.asc",
             self.base_url
         );
         let resp = self
@@ -498,6 +510,48 @@ impl SupabaseClient {
             .await?;
 
         parse_json_response(resp, "fetch_user_groups").await
+    }
+
+    pub async fn dismiss_cloud_project(
+        &self,
+        group_id: Uuid,
+        project_id: &str,
+    ) -> Result<GroupRecord> {
+        let sess = self.ensure_valid_jwt().await?;
+        let url = format!("{}/rest/v1/rpc/dismiss_cloud_project", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .headers(self.authed_headers(&sess.access_token)?)
+            .json(&serde_json::json!({
+                "p_group_id": group_id,
+                "p_project_id": project_id,
+            }))
+            .send()
+            .await?;
+
+        parse_json_response(resp, "dismiss_cloud_project").await
+    }
+
+    pub async fn set_group_history_since(
+        &self,
+        group_id: Uuid,
+        since_ts: i64,
+    ) -> Result<GroupRecord> {
+        let sess = self.ensure_valid_jwt().await?;
+        let url = format!("{}/rest/v1/rpc/set_group_history_since", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .headers(self.authed_headers(&sess.access_token)?)
+            .json(&serde_json::json!({
+                "p_group_id": group_id,
+                "p_since_ts": since_ts,
+            }))
+            .send()
+            .await?;
+
+        parse_json_response(resp, "set_group_history_since").await
     }
 
     pub async fn update_group_printer_status(
@@ -681,7 +735,7 @@ impl SupabaseClient {
     ) -> Result<Vec<Spool>> {
         let sess = self.ensure_valid_jwt().await?;
         let url = format!(
-            "{}/rest/v1/spools?group_id=eq.{}&select=id,group_id,name,material,color_hex,initial_total_grams,ace_slot,last_ace_slot,ace_sku,source,low_threshold_grams,archived,needs_setup,partner_reserved_remaining,updated_at,spool_quotas(id,spool_id,user_id,initial_grams,remaining_grams,updated_at)&order=updated_at.desc",
+            "{}/rest/v1/spools?group_id=eq.{}&select=id,group_id,name,material,color_hex,initial_total_grams,ace_slot,last_ace_slot,ace_sku,source,low_threshold_grams,archived,needs_setup,partner_reserved_remaining,cost_eur,updated_at,spool_quotas(id,spool_id,user_id,initial_grams,remaining_grams,updated_at)&order=updated_at.desc",
             self.base_url, group_id
         );
         let resp = self
@@ -730,6 +784,7 @@ impl SupabaseClient {
                     archived: r.archived,
                     needs_setup: r.needs_setup,
                     partner_reserved_remaining: r.partner_reserved_remaining,
+                    cost_eur: r.cost_eur,
                     updated_at: r.updated_at,
                     quotas,
                 }
@@ -754,6 +809,7 @@ impl SupabaseClient {
         source: &str,
         needs_setup: bool,
         partner_reserved_remaining: f64,
+        cost_eur: Option<f64>,
     ) -> Result<Uuid> {
         let sess = self.ensure_valid_jwt().await?;
         let url = format!("{}/rest/v1/rpc/create_spool_with_quotas", self.base_url);
@@ -785,6 +841,7 @@ impl SupabaseClient {
                 "p_source": source,
                 "p_needs_setup": needs_setup,
                 "p_partner_reserved_remaining": partner_reserved_remaining,
+                "p_cost_eur": cost_eur,
             }))
             .send()
             .await?;
@@ -802,6 +859,7 @@ impl SupabaseClient {
         initial_total_grams: f64,
         low_threshold_grams: f64,
         needs_setup: bool,
+        cost_eur: Option<f64>,
     ) -> Result<()> {
         let sess = self.ensure_valid_jwt().await?;
         let url = format!("{}/rest/v1/rpc/update_spool_details", self.base_url);
@@ -817,6 +875,7 @@ impl SupabaseClient {
                 "p_initial_total_grams": initial_total_grams,
                 "p_low_threshold_grams": low_threshold_grams,
                 "p_needs_setup": needs_setup,
+                "p_cost_eur": cost_eur,
             }))
             .send()
             .await?;
@@ -839,6 +898,7 @@ impl SupabaseClient {
         log_id: Option<Uuid>,
         encrypted_payload: Option<&str>,
         nonce: Option<&str>,
+        preserve_initial: bool,
     ) -> Result<()> {
         let sess = self.ensure_valid_jwt().await?;
         let url = format!("{}/rest/v1/rpc/calibrate_spool_quotas", self.base_url);
@@ -864,6 +924,7 @@ impl SupabaseClient {
                 "p_log_id": log_id,
                 "p_encrypted_payload": encrypted_payload,
                 "p_nonce": nonce,
+                "p_preserve_initial": preserve_initial,
             }))
             .send()
             .await?;
@@ -887,7 +948,7 @@ impl SupabaseClient {
         let sess = self.ensure_valid_jwt().await?;
         let url = format!("{}/rest/v1/spools?id=eq.{}", self.base_url, spool_id);
         let mut headers = self.authed_headers(&sess.access_token)?;
-        headers.insert("Prefer", HeaderValue::from_static("return=minimal"));
+        headers.insert("prefer", HeaderValue::from_static("return=minimal"));
 
         let resp = self
             .http
@@ -910,10 +971,19 @@ impl SupabaseClient {
     }
 
     pub async fn fetch_encrypted_logs(&self, group_id: Uuid) -> Result<Vec<EncryptedLogRow>> {
+        self.fetch_encrypted_logs_paginated(group_id, 200, 0).await
+    }
+
+    pub async fn fetch_encrypted_logs_paginated(
+        &self,
+        group_id: Uuid,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<EncryptedLogRow>> {
         let sess = self.ensure_valid_jwt().await?;
         let url = format!(
-            "{}/rest/v1/encrypted_print_logs?group_id=eq.{}&select=id,group_id,spool_id,user_id,status,grams_deducted,encrypted_payload,nonce,cloud_project_id,created_at&order=created_at.desc&limit=200",
-            self.base_url, group_id
+            "{}/rest/v1/encrypted_print_logs?group_id=eq.{}&select=id,group_id,spool_id,user_id,status,grams_deducted,encrypted_payload,nonce,cloud_project_id,reverted_log_id,created_at&order=created_at.desc&limit={}&offset={}",
+            self.base_url, group_id, limit.clamp(1, 500), offset
         );
         let resp = self
             .http
@@ -922,7 +992,70 @@ impl SupabaseClient {
             .send()
             .await?;
 
-        parse_json_response(resp, "fetch_encrypted_logs").await
+        parse_json_response(resp, "fetch_encrypted_logs_paginated").await
+    }
+
+    pub async fn fetch_logged_cloud_project_ids(&self, group_id: Uuid) -> Result<Vec<String>> {
+        #[derive(Deserialize)]
+        struct CloudIdRow {
+            cloud_project_id: Option<String>,
+        }
+        let sess = self.ensure_valid_jwt().await?;
+        let url = format!(
+            "{}/rest/v1/encrypted_print_logs?group_id=eq.{}&cloud_project_id=not.is.null&select=cloud_project_id&order=created_at.desc&limit=2000",
+            self.base_url, group_id
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .headers(self.authed_headers(&sess.access_token)?)
+            .send()
+            .await?;
+        let rows: Vec<CloudIdRow> =
+            parse_json_response(resp, "fetch_logged_cloud_project_ids").await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|r| r.cloud_project_id)
+            .collect())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn undo_print_log(
+        &self,
+        undo_log_id: Uuid,
+        target_log_id: Uuid,
+        group_id: Uuid,
+        spool_id: Uuid,
+        grams_delta: f64,
+        encrypted_payload: &str,
+        nonce: &str,
+        reverse_deductions: &[UserDeduction],
+    ) -> Result<()> {
+        let sess = self.ensure_valid_jwt().await?;
+        let url = format!("{}/rest/v1/rpc/undo_print_log", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .headers(self.authed_headers(&sess.access_token)?)
+            .json(&serde_json::json!({
+                "p_undo_log_id": undo_log_id,
+                "p_target_log_id": target_log_id,
+                "p_group_id": group_id,
+                "p_spool_id": spool_id,
+                "p_grams_delta": grams_delta,
+                "p_encrypted_payload": encrypted_payload,
+                "p_nonce": nonce,
+                "p_reverse_deductions": reverse_deductions,
+            }))
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("RPC undo_print_log fallita ({status}): {body}"));
+        }
+        Ok(())
     }
 
     pub async fn record_print_usage_rpc(&self, payload: &RecordUsageRpcPayload) -> Result<()> {
@@ -976,7 +1109,7 @@ mod tests {
             DEFAULT_SUPABASE_PUBLISHABLE_KEY
         );
         assert!(headers
-            .get("Authorization")
+            .get(AUTHORIZATION)
             .unwrap()
             .to_str()
             .unwrap()

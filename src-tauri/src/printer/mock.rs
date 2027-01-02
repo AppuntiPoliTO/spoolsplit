@@ -267,6 +267,7 @@ G1 E700.0
             archived: false,
             needs_setup: false,
             partner_reserved_remaining: Some(0.0),
+            cost_eur: None,
             updated_at: Utc::now(),
             quotas: vec![SpoolQuota {
                 id: Uuid::new_v4(),

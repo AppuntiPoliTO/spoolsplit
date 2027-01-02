@@ -15,6 +15,7 @@ use tokio::sync::{watch, RwLock};
 use tracing::warn;
 
 pub const ANYCUBIC_CLOUD_BASE_URL: &str = "https://cloud-universe.anycubic.com/p/p/workbench/api";
+pub const DEFAULT_HISTORY_SINCE_TS: i64 = 1_796_922_045; // 2026-12-10T17:00:45Z (prima stampa PETG giallo)
 const AC_APP_ID: &str = "f9b3528877c94d5c9c5af32245db46ef";
 const AC_APP_SECRET: &str = "0cf75926606049a3937f56b0373b99fb";
 const AC_VERSION_WEB: &str = "1.0.0";
@@ -47,6 +48,16 @@ pub struct AnycubicPrinterSummary {
     pub ace_slots: Vec<AceSlotReading>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CloudMaterialUsage {
+    /// 1-based ACE Pro slot index (`1..=4`).
+    pub slot: u8,
+    pub material_type: String,
+    pub color_hex: String,
+    pub estimated_grams: f64,
+    pub counted_grams: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CloudProjectRecord {
     pub project_id: String,
@@ -54,7 +65,11 @@ pub struct CloudProjectRecord {
     pub state: PrinterState,
     pub current_layer: u32,
     pub total_layers: u32,
+    pub progress_pct: f64,
+    pub estimated_grams: f64,
     pub used_grams: f64,
+    pub created_at_ts: i64,
+    pub materials: Vec<CloudMaterialUsage>,
     #[serde(default)]
     pub active_slot: Option<u8>,
 }
@@ -142,28 +157,31 @@ impl AnycubicCloudClient {
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         headers.insert(ORIGIN, HeaderValue::from_static(AC_ORIGIN));
         headers.insert(USER_AGENT, HeaderValue::from_static(AC_USER_AGENT));
-        headers.insert("Xx-Device-Type", HeaderValue::from_static("web"));
-        headers.insert("Xx-Is-Cn", HeaderValue::from_static("2"));
-        headers.insert("Xx-Version", HeaderValue::from_static(AC_VERSION_WEB));
-        headers.insert("XX-LANGUAGE", HeaderValue::from_static("US"));
+        headers.insert("xx-device-type", HeaderValue::from_static("web"));
+        headers.insert("xx-is-cn", HeaderValue::from_static("2"));
+        headers.insert("xx-version", HeaderValue::from_static(AC_VERSION_WEB));
+        headers.insert("xx-language", HeaderValue::from_static("US"));
         headers.insert(
-            "Xx-Nonce",
-            HeaderValue::from_str(&nonce).context("Header Xx-Nonce non valido")?,
+            "xx-nonce",
+            HeaderValue::from_str(&nonce).context("Header xx-nonce non valido")?,
         );
         headers.insert(
-            "Xx-Timestamp",
-            HeaderValue::from_str(&timestamp_ms).context("Header Xx-Timestamp non valido")?,
+            "xx-timestamp",
+            HeaderValue::from_str(&timestamp_ms).context("Header xx-timestamp non valido")?,
         );
         headers.insert(
-            "Xx-Signature",
-            HeaderValue::from_str(&signature).context("Header Xx-Signature non valido")?,
+            "xx-signature",
+            HeaderValue::from_str(&signature).context("Header xx-signature non valido")?,
         );
 
         if let Some(tok) = xx_token {
-            headers.insert(
-                "XX-Token",
-                HeaderValue::from_str(tok.trim()).context("Header XX-Token non valido")?,
-            );
+            let trimmed = tok.trim();
+            if !trimmed.is_empty() {
+                headers.insert(
+                    "xx-token",
+                    HeaderValue::from_str(trimmed).context("Header xx-token non valido")?,
+                );
+            }
         }
         Ok(headers)
     }
@@ -403,12 +421,36 @@ impl AnycubicCloudClient {
     }
 
     pub async fn fetch_recent_projects(&self) -> Result<Vec<CloudProjectRecord>> {
-        let raw = self
-            .get_json_with_auto_refresh("/work/project/getProjects?page=1&limit=10")
-            .await?;
-        let mut projects = parse_projects_list(&raw);
+        self.fetch_projects_since(DEFAULT_HISTORY_SINCE_TS, 3).await
+    }
 
-        for proj in projects.iter_mut().take(3) {
+    pub async fn fetch_projects_since(
+        &self,
+        since_ts: i64,
+        max_pages: u32,
+    ) -> Result<Vec<CloudProjectRecord>> {
+        let mut collected: Vec<CloudProjectRecord> = Vec::new();
+        for page in 1..=max_pages.max(1) {
+            let path = format!("/work/project/getProjects?page={page}&limit=20");
+            let raw = self.get_json_with_auto_refresh(&path).await?;
+            let page_items = parse_projects_list(&raw);
+            if page_items.is_empty() {
+                break;
+            }
+            let mut reached_older = false;
+            for proj in page_items {
+                if since_ts > 0 && proj.created_at_ts > 0 && proj.created_at_ts < since_ts {
+                    reached_older = true;
+                    continue;
+                }
+                collected.push(proj);
+            }
+            if reached_older {
+                break;
+            }
+        }
+
+        for proj in collected.iter_mut().take(5) {
             if let Ok(Ok(detail)) = tokio::time::timeout(
                 Duration::from_secs(4),
                 self.get_json_with_auto_refresh(&format!("/v2/project/info?id={}", proj.project_id)),
@@ -418,7 +460,7 @@ impl AnycubicCloudClient {
                 enrich_project_detail(proj, &detail);
             }
         }
-        Ok(projects)
+        Ok(collected)
     }
 
     pub async fn test_connection(&self) -> CloudDiagnosticReport {
@@ -846,10 +888,9 @@ pub fn apply_cloud_status_payload(
         }
     }
 
-    if let Some(grams) = extract_f64(
-        project_obj,
-        &["used_grams", "filament_used_g", "material_used", "supplies_usage"],
-    ) {
+    let primary_mat = extract_string(project_obj, &["material_type", "filament_type"])
+        .unwrap_or_else(|| "PLA".to_string());
+    if let Some(grams) = extract_used_grams(project_obj, &primary_mat) {
         if (grams - t.estimated_grams).abs() > 0.01 {
             t.estimated_grams = grams;
             changed = true;
@@ -867,6 +908,147 @@ pub fn apply_cloud_status_payload(
     }
 
     changed
+}
+
+pub fn mm_to_grams(length_mm: f64, material_type: &str) -> f64 {
+    let density = match material_type.trim().to_ascii_uppercase().as_str() {
+        "PETG" => 1.27,
+        "ABS" => 1.04,
+        "ASA" => 1.07,
+        "TPU" => 1.21,
+        _ => 1.24,
+    };
+    let area_mm2 = std::f64::consts::PI * (1.75_f64 / 2.0_f64).powi(2);
+    let volume_cm3 = (length_mm * area_mm2) / 1000.0;
+    (volume_cm3 * density * 100.0).round() / 100.0
+}
+
+fn normalize_color_hex(val: Option<&Value>) -> String {
+    let Some(v) = val else {
+        return String::new();
+    };
+    if let Some(arr) = v.as_array() {
+        if arr.len() >= 3 {
+            let r = arr[0].as_u64().unwrap_or(0).min(255);
+            let g = arr[1].as_u64().unwrap_or(0).min(255);
+            let b = arr[2].as_u64().unwrap_or(0).min(255);
+            return format!("#{r:02X}{g:02X}{b:02X}");
+        }
+    }
+    if let Some(s) = v.as_str() {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() && !trimmed.starts_with('#') && trimmed.len() >= 6 {
+            return format!("#{}", trimmed[..6].to_ascii_uppercase());
+        }
+        if trimmed.starts_with('#') {
+            return trimmed.to_ascii_uppercase();
+        }
+        return trimmed.to_string();
+    }
+    String::new()
+}
+
+/// Extracts a field that Anycubic may return either as JSON object/array or as a stringified JSON string.
+fn parse_nested_json(obj: &Value, key: &str) -> Option<Value> {
+    let val = obj.get(key)?;
+    if val.is_object() || val.is_array() {
+        return Some(val.clone());
+    }
+    if let Some(s) = val.as_str() {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                return Some(parsed);
+            }
+        }
+    }
+    None
+}
+
+fn extract_used_grams(obj: &Value, material_type: &str) -> Option<f64> {
+    if let Some(g) = extract_f64(obj, &["used_grams", "filament_used_g", "material_used"]) {
+        return Some((g * 100.0).round() / 100.0);
+    }
+    let supplies_mm = extract_f64(obj, &["supplies_usage"]).or_else(|| {
+        parse_nested_json(obj, "settings")
+            .and_then(|s| extract_f64(&s, &["supplies_usage"]))
+    })?;
+    if supplies_mm > 0.0 {
+        Some(mm_to_grams(supplies_mm, material_type))
+    } else {
+        Some(0.0)
+    }
+}
+
+fn parse_timestamp_secs(obj: &Value) -> i64 {
+    for key in ["create_time", "created_at", "start_time"] {
+        if let Some(v) = obj.get(key) {
+            if let Some(n) = v.as_i64() {
+                return if n > 1_000_000_000_000 { n / 1000 } else { n };
+            }
+            if let Some(s) = v.as_str() {
+                if let Ok(n) = s.trim().parse::<i64>() {
+                    return if n > 1_000_000_000_000 { n / 1000 } else { n };
+                }
+                if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s.trim()) {
+                    return dt.timestamp();
+                }
+            }
+        }
+    }
+    0
+}
+
+fn parse_slice_materials(
+    obj: &Value,
+    used_grams: f64,
+    progress_pct: f64,
+    state: PrinterState,
+) -> (f64, Vec<CloudMaterialUsage>) {
+    let slice_param_val = parse_nested_json(obj, "slice_param");
+    let paint_infos = slice_param_val
+        .as_ref()
+        .and_then(|sp| sp.get("paint_infos"))
+        .and_then(|v| v.as_array())
+        .or_else(|| obj.get("paint_infos").and_then(|v| v.as_array()));
+
+    let Some(items) = paint_infos else {
+        return (0.0, Vec::new());
+    };
+
+    let estimated_total: f64 = items
+        .iter()
+        .filter_map(|m| extract_f64(m, &["filament_used", "used_grams"]))
+        .sum();
+    let ratio = match state {
+        PrinterState::Completed => 1.0,
+        _ => (progress_pct / 100.0).clamp(0.0, 1.0),
+    };
+
+    let mut out = Vec::with_capacity(items.len());
+    for (idx, m) in items.iter().enumerate() {
+        let raw_slot = extract_u32(m, &["ams_index", "slot_index", "index", "tray_id"])
+            .map(|s| if s < 4 { s + 1 } else { s })
+            .unwrap_or((idx + 1) as u32);
+        let slot = (raw_slot as u8).clamp(1, 4);
+        let mat_type = extract_string(m, &["filament_type", "material_type"])
+            .unwrap_or_else(|| "PLA".to_string());
+        let color_hex = normalize_color_hex(m.get("color").or_else(|| m.get("paint_color")));
+        let mat_est = extract_f64(m, &["filament_used", "used_grams"]).unwrap_or(0.0);
+        let mat_counted = if estimated_total > 0.0 && used_grams > 0.0 {
+            used_grams * (mat_est / estimated_total)
+        } else {
+            mat_est * ratio
+        };
+        out.push(CloudMaterialUsage {
+            slot,
+            material_type: mat_type,
+            color_hex,
+            estimated_grams: (mat_est * 100.0).round() / 100.0,
+            counted_grams: (mat_counted * 100.0).round() / 100.0,
+        });
+    }
+    ((estimated_total * 100.0).round() / 100.0, out)
 }
 
 pub fn parse_projects_list(val: &Value) -> Vec<CloudProjectRecord> {
@@ -895,10 +1077,45 @@ pub fn parse_projects_list(val: &Value) -> Vec<CloudProjectRecord> {
                 extract_u32(item, &["curr_layer", "current_layer", "slice_curr_layer"]).unwrap_or(0);
             let total_layers =
                 extract_u32(item, &["total_layers", "total_layer", "slice_total_layer"]).unwrap_or(0);
-            let used_grams =
-                extract_f64(item, &["used_grams", "filament_used_g", "supplies_usage"]).unwrap_or(0.0);
-            let active_slot = extract_u32(item, &["active_slot", "ams_slot", "extruder", "slot_index"])
-                .map(|s| (s as u8).min(3));
+            let progress_pct = extract_f64(item, &["progress", "percent", "print_progress"])
+                .unwrap_or(if state == PrinterState::Completed { 100.0 } else { 0.0 })
+                .clamp(0.0, 100.0);
+
+            let (_, preliminary_mats) = parse_slice_materials(item, 0.0, progress_pct, state);
+            let primary_mat = preliminary_mats
+                .first()
+                .map(|m| m.material_type.as_str())
+                .unwrap_or("PLA");
+
+            let raw_used = extract_used_grams(item, primary_mat);
+            let (estimated_grams, _) = parse_slice_materials(item, 0.0, progress_pct, state);
+            let used_grams = match raw_used {
+                Some(g) if g > 0.0 => g,
+                _ => {
+                    let ratio = if state == PrinterState::Completed {
+                        1.0
+                    } else {
+                        (progress_pct / 100.0).clamp(0.0, 1.0)
+                    };
+                    ((estimated_grams * ratio) * 100.0).round() / 100.0
+                }
+            };
+            let (estimated_grams, materials) =
+                parse_slice_materials(item, used_grams, progress_pct, state);
+            let created_at_ts = parse_timestamp_secs(item);
+            let active_slot =
+                extract_u32(item, &["active_slot", "ams_slot", "extruder", "slot_index"])
+                    .map(|s| (s as u8).min(3))
+                    .or_else(|| {
+                        materials
+                            .iter()
+                            .max_by(|a, b| {
+                                a.counted_grams
+                                    .partial_cmp(&b.counted_grams)
+                                    .unwrap_or(std::cmp::Ordering::Equal)
+                            })
+                            .map(|m| m.slot.saturating_sub(1))
+                    });
 
             Some(CloudProjectRecord {
                 project_id,
@@ -906,7 +1123,11 @@ pub fn parse_projects_list(val: &Value) -> Vec<CloudProjectRecord> {
                 state,
                 current_layer,
                 total_layers,
+                progress_pct,
+                estimated_grams,
                 used_grams,
+                created_at_ts,
+                materials,
                 active_slot,
             })
         })
@@ -921,11 +1142,8 @@ fn enrich_project_detail(proj: &mut CloudProjectRecord, val: &Value) {
     if let Some(tot) = extract_u32(data, &["total_layers", "total_layer", "slice_total_layer"]) {
         proj.total_layers = tot;
     }
-    if let Some(g) = extract_f64(data, &["used_grams", "filament_used_g", "supplies_usage"]) {
-        proj.used_grams = g;
-    }
-    if let Some(slot) = extract_u32(data, &["active_slot", "ams_slot", "extruder", "slot_index"]) {
-        proj.active_slot = Some((slot as u8).min(3));
+    if let Some(pct) = extract_f64(data, &["progress", "percent", "print_progress"]) {
+        proj.progress_pct = pct.clamp(0.0, 100.0);
     }
     if let Some(st) = data
         .get("print_status")
@@ -934,25 +1152,45 @@ fn enrich_project_detail(proj: &mut CloudProjectRecord, val: &Value) {
     {
         proj.state = st;
     }
+    let primary_mat = proj
+        .materials
+        .first()
+        .map(|m| m.material_type.as_str())
+        .unwrap_or("PLA");
+    if let Some(g) = extract_used_grams(data, primary_mat) {
+        if g > 0.0 {
+            proj.used_grams = g;
+        }
+    }
+    let (est, mats) = parse_slice_materials(data, proj.used_grams, proj.progress_pct, proj.state);
+    if !mats.is_empty() {
+        proj.estimated_grams = est;
+        proj.materials = mats;
+    }
+    if let Some(slot) = extract_u32(data, &["active_slot", "ams_slot", "extruder", "slot_index"]) {
+        proj.active_slot = Some((slot as u8).min(3));
+    }
 }
 
 fn map_cloud_state(v: &Value) -> Option<PrinterState> {
     match v {
         Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
-            "printing" | "running" | "heating" | "busy" | "1" => Some(PrinterState::Printing),
-            "paused" | "pause" | "pausing" | "2" => Some(PrinterState::Paused),
-            "finished" | "completed" | "done" | "complete" | "3" => Some(PrinterState::Completed),
-            "cancelled" | "canceled" | "stopped" | "stop" | "aborted" | "4" => {
+            "printing" | "running" | "heating" | "busy" | "1" | "4" | "5" | "6" | "7" | "9" => {
+                Some(PrinterState::Printing)
+            }
+            "paused" | "pause" | "pausing" => Some(PrinterState::Paused),
+            "finished" | "completed" | "done" | "complete" | "2" => Some(PrinterState::Completed),
+            "cancelled" | "canceled" | "stopped" | "stop" | "aborted" | "3" => {
                 Some(PrinterState::Cancelled)
             }
             "idle" | "free" | "ready" | "standby" | "0" => Some(PrinterState::Idle),
             _ => None,
         },
         Value::Number(n) => match n.as_i64()? {
-            1 => Some(PrinterState::Printing),
-            2 => Some(PrinterState::Paused),
-            3 => Some(PrinterState::Completed),
-            4 => Some(PrinterState::Cancelled),
+            // AnycubicPrintStatus: 1=Printing, 2=Complete, 3=Cancelled, 4..9=Downloading/Preheating/Levelling
+            1 | 4 | 5 | 6 | 7 | 9 => Some(PrinterState::Printing),
+            2 => Some(PrinterState::Completed),
+            3 => Some(PrinterState::Cancelled),
             0 => Some(PrinterState::Idle),
             _ => None,
         },
@@ -1126,7 +1364,7 @@ mod tests {
                     "curr_layer": 37,
                     "total_layers": 100,
                     "progress": 37.0,
-                    "supplies_usage": 14.2
+                    "supplies_usage": 4760
                 }
             }
         });
@@ -1136,6 +1374,7 @@ mod tests {
         assert_eq!(t.current_layer, 37);
         assert_eq!(t.total_layers, 100);
         assert_eq!(t.filename.as_deref(), Some("supporto_ace.gcode"));
+        assert!((t.estimated_grams - 14.2).abs() < 0.25);
 
         let cancelled = serde_json::json!({
             "code": 1,
@@ -1231,5 +1470,57 @@ mod tests {
         ));
         assert_eq!(t.state, PrinterState::Idle);
         assert_eq!(t.filename, None);
+    }
+
+    #[test]
+    fn builds_lowercase_signed_headers_without_panicking() {
+        let headers = AnycubicCloudClient::build_signed_headers(Some("jwt-test-token")).unwrap();
+        assert_eq!(headers.get("xx-token").unwrap(), "jwt-test-token");
+        assert_eq!(headers.get("xx-device-type").unwrap(), "web");
+        assert_eq!(
+            headers
+                .get("xx-signature")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .len(),
+            32
+        );
+    }
+
+    #[test]
+    fn parses_real_anycubic_projects_with_stringified_settings_and_slice_param() {
+        let raw = serde_json::json!({
+            "code": 1,
+            "data": [
+                {
+                    "id": 161832043,
+                    "gcode_name": "1230-1556-Pompompurin_PETG.gcode",
+                    "print_status": 2,
+                    "progress": 100,
+                    "create_time": 1798642634,
+                    "settings": "{\"supplies_usage\": 18938}",
+                    "slice_param": "{\"paint_infos\": [{\"filament_type\": \"PETG\", \"color\": [255, 236, 61], \"filament_used\": 50.05}]}"
+                },
+                {
+                    "id": 161428182,
+                    "gcode_name": "failed_star.gcode",
+                    "print_status": 3,
+                    "progress": 9,
+                    "create_time": 1798567758,
+                    "settings": "{\"supplies_usage\": 145}",
+                    "slice_param": "{\"paint_infos\": [{\"filament_type\": \"PETG\", \"color\": [255, 236, 61], \"filament_used\": 1.1}]}"
+                }
+            ]
+        });
+        let list = parse_projects_list(&raw);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].state, PrinterState::Completed);
+        assert!((list[0].used_grams - 57.85).abs() < 0.25);
+        assert_eq!(list[0].materials.len(), 1);
+        assert_eq!(list[0].materials[0].slot, 1);
+        assert_eq!(list[0].materials[0].color_hex, "#FFEC3D");
+        assert_eq!(list[1].state, PrinterState::Cancelled);
+        assert!((list[1].used_grams - 0.44).abs() < 0.1);
     }
 }

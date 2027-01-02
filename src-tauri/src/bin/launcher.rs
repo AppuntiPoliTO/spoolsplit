@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use anyhow::{anyhow, Context, Result};
 use spoolsplit_lib::lifecycle::slicer_watcher::discover_slicer_path;
 use std::path::PathBuf;

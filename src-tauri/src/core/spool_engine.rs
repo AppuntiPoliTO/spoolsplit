@@ -70,6 +70,8 @@ pub struct Spool {
     pub needs_setup: bool,
     #[serde(default)]
     pub partner_reserved_remaining: Option<f64>,
+    #[serde(default)]
+    pub cost_eur: Option<f64>,
     pub updated_at: DateTime<Utc>,
     pub quotas: Vec<SpoolQuota>,
 }
@@ -97,12 +99,16 @@ pub struct FriendSpoolDebt {
     pub debtor_user_id: Uuid,
     pub creditor_user_id: Uuid,
     pub amount_grams: f64,
+    #[serde(default)]
+    pub amount_eur: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct FriendBalanceSummary {
     /// Positive => partner owes me; Negative => I owe partner.
     pub net_grams_owed_to_me: f64,
+    #[serde(default)]
+    pub net_eur_owed_to_me: f64,
     pub per_spool_debts: Vec<FriendSpoolDebt>,
 }
 
@@ -187,6 +193,8 @@ pub struct PrintLogPayload {
     pub assignment: PrintAssignment,
     pub stop_reason: String,
     pub notes: String,
+    #[serde(default)]
+    pub undo_deductions: Option<Vec<UserDeduction>>,
 }
 
 /// Builds default 500/500 (or 50/50) split quotas for a new physical spool.
@@ -298,24 +306,40 @@ pub fn compute_friend_balance(
 
         if my_rem < -0.01 {
             let debt = round2(-my_rem);
+            let debt_eur = spool
+                .cost_eur
+                .filter(|&c| c > 0.0 && spool.initial_total_grams > 0.0)
+                .map(|c| round2(c * (debt / spool.initial_total_grams)));
             summary.net_grams_owed_to_me = round2(summary.net_grams_owed_to_me - debt);
+            if let Some(eur) = debt_eur {
+                summary.net_eur_owed_to_me = round2(summary.net_eur_owed_to_me - eur);
+            }
             summary.per_spool_debts.push(FriendSpoolDebt {
                 spool_id: spool.id,
                 spool_name: spool.name.clone(),
                 debtor_user_id: my_user_id,
                 creditor_user_id: partner_id,
                 amount_grams: debt,
+                amount_eur: debt_eur,
             });
         }
         if partner_rem < -0.01 {
             let debt = round2(-partner_rem);
+            let debt_eur = spool
+                .cost_eur
+                .filter(|&c| c > 0.0 && spool.initial_total_grams > 0.0)
+                .map(|c| round2(c * (debt / spool.initial_total_grams)));
             summary.net_grams_owed_to_me = round2(summary.net_grams_owed_to_me + debt);
+            if let Some(eur) = debt_eur {
+                summary.net_eur_owed_to_me = round2(summary.net_eur_owed_to_me + eur);
+            }
             summary.per_spool_debts.push(FriendSpoolDebt {
                 spool_id: spool.id,
                 spool_name: spool.name.clone(),
                 debtor_user_id: partner_id,
                 creditor_user_id: my_user_id,
                 amount_grams: debt,
+                amount_eur: debt_eur,
             });
         }
     }
@@ -712,6 +736,7 @@ mod tests {
             archived: false,
             needs_setup: false,
             partner_reserved_remaining: Some(0.0),
+            cost_eur: None,
             updated_at: Utc::now(),
             quotas: vec![
                 SpoolQuota {
@@ -997,5 +1022,18 @@ mod tests {
 
         let actions = reconcile_ace_slots(&readings, &spools);
         assert!(actions.is_empty());
+    }
+
+    #[test]
+    fn compute_friend_balance_calculates_eur_when_cost_present() {
+        let me = Uuid::new_v4();
+        let partner = Uuid::new_v4();
+        let mut s1 = sample_spool(me, partner, -100.0, 400.0, 1);
+        s1.cost_eur = Some(20.0); // 20 EUR / 1000g -> 0.02 EUR/g -> -2.00 EUR
+
+        let balance = compute_friend_balance(&[s1], me, Some(partner));
+        assert_eq!(balance.net_grams_owed_to_me, -100.0);
+        assert_eq!(balance.net_eur_owed_to_me, -2.0);
+        assert_eq!(balance.per_spool_debts[0].amount_eur, Some(2.0));
     }
 }

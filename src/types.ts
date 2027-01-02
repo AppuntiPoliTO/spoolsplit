@@ -10,8 +10,6 @@ export type PrinterState =
   | "cancelled";
 
 export interface AppSettings {
-  kobra_ip: string;
-  allow_self_signed_tls: boolean;
   use_mock_printer: boolean;
   slicer_path: string;
   default_low_threshold_grams: number;
@@ -20,6 +18,41 @@ export interface AppSettings {
   remember_group_key: boolean;
   supabase_url: string;
   supabase_publishable_key: string;
+  history_since_ts: number;
+  telegram_bot_token: string;
+  telegram_chat_id: number | null;
+  auto_check_updates: boolean;
+}
+
+export interface CloudMaterialUsage {
+  slot: number;
+  material_type: string;
+  color_hex: string;
+  estimated_grams: number;
+  counted_grams: number;
+}
+
+export interface CloudProjectRecord {
+  project_id: string;
+  filename: string;
+  state: PrinterState;
+  current_layer: number;
+  total_layers: number;
+  progress_pct: number;
+  estimated_grams: number;
+  used_grams: number;
+  created_at_ts: number;
+  materials: CloudMaterialUsage[];
+  active_slot: number | null;
+}
+
+export interface UpdateInfo {
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  release_notes: string;
+  download_url: string | null;
+  html_url: string;
 }
 
 export interface AceSlotReading {
@@ -71,6 +104,8 @@ export interface GroupRecord {
   connected_printer_name: string | null;
   connected_printer_online: boolean;
   ace_slots_snapshot: AceSlotReading[];
+  dismissed_cloud_ids: string[];
+  history_since_ts: number;
 }
 
 export interface GroupMemberRecord {
@@ -106,6 +141,7 @@ export interface Spool {
   archived: boolean;
   needs_setup: boolean;
   partner_reserved_remaining: number | null;
+  cost_eur: number | null;
   updated_at: string;
   quotas: SpoolQuota[];
 }
@@ -116,11 +152,18 @@ export interface FriendSpoolDebt {
   debtor_user_id: string;
   creditor_user_id: string;
   amount_grams: number;
+  amount_eur: number | null;
 }
 
 export interface FriendBalanceSummary {
   net_grams_owed_to_me: number;
+  net_eur_owed_to_me: number;
   per_spool_debts: FriendSpoolDebt[];
+}
+
+export interface UserDeduction {
+  user_id: string;
+  grams: number;
 }
 
 export interface PrintLogPayload {
@@ -134,6 +177,7 @@ export interface PrintLogPayload {
   assignment: PrintAssignment;
   stop_reason: string;
   notes: string;
+  undo_deductions?: UserDeduction[] | null;
 }
 
 export interface DecryptedLogEntry {
@@ -144,6 +188,7 @@ export interface DecryptedLogEntry {
   user_display_name: string;
   status: "completed" | "cancelled" | "manual_adjustment" | string;
   grams_deducted: number;
+  reverted_log_id: string | null;
   created_at: string;
   payload: PrintLogPayload | null;
   decrypt_error: string | null;
@@ -208,6 +253,7 @@ export interface BootstrapSnapshot {
   anycubic_token_expired: boolean;
   selected_printer_id: string | null;
   cloud_printers: AnycubicPrinterSummary[];
+  pending_cloud_projects: CloudProjectRecord[];
   active_print_claim: ActivePrintClaim | null;
   spools: Spool[];
   logs: DecryptedLogEntry[];
@@ -220,6 +266,9 @@ export interface BootstrapSnapshot {
   last_auth_error: string | null;
   autostart_enabled: boolean;
   pending_sync_count: number;
+  dead_letter_count: number;
+  last_sync_at: string | null;
   pending_exit_after_print: boolean;
   hook_command: string;
+  available_update: UpdateInfo | null;
 }

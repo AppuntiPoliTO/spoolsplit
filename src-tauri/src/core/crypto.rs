@@ -373,11 +373,6 @@ impl CredentialStore {
         let mut raw_key = Zeroizing::new([0u8; 32]);
         rand::thread_rng().fill_bytes(&mut *raw_key);
         let key_b64 = Zeroizing::new(B64.encode(*raw_key));
-        let key_entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ANYCUBIC_OVERFLOW_KEY_USER)
-            .context("Impossibile accedere a Windows Credential Manager per overflow key")?;
-        key_entry
-            .set_password(&key_b64)
-            .context("Salvataggio chiave overflow Anycubic fallito")?;
 
         let cipher = GroupCipher { key: raw_key };
         let blob = cipher.encrypt_json(&compact, b"anycubic_token_overflow_v1")?;
@@ -385,7 +380,20 @@ impl CredentialStore {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&path, serde_json::to_string(&blob)?)?;
+        let tmp_path = path.with_extension("enc.tmp");
+        std::fs::write(&tmp_path, serde_json::to_string(&blob)?)?;
+
+        let key_entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ANYCUBIC_OVERFLOW_KEY_USER)
+            .context("Impossibile accedere a Windows Credential Manager per overflow key")?;
+        if let Err(err) = key_entry.set_password(&key_b64) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(anyhow!("Salvataggio chiave overflow Anycubic fallito: {err}"));
+        }
+
+        if let Err(err) = std::fs::rename(&tmp_path, &path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(anyhow!("Salvataggio file overflow Anycubic fallito: {err}"));
+        }
 
         entry
             .set_password(OVERFLOW_MARKER)
@@ -445,7 +453,9 @@ impl CredentialStore {
         {
             let _ = key_entry.delete_credential();
         }
-        let _ = std::fs::remove_file(anycubic_overflow_path());
+        let path = anycubic_overflow_path();
+        let _ = std::fs::remove_file(path.with_extension("enc.tmp"));
+        let _ = std::fs::remove_file(path);
         Ok(())
     }
 }

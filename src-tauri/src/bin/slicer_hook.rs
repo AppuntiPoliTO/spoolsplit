@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use anyhow::{anyhow, Context, Result};
 use spoolsplit_lib::core::gcode_parser::parse_gcode_file;
 use spoolsplit_lib::lifecycle::ipc_server::{incoming_dir_path, token_file_path, IPC_PORT};

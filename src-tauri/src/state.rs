@@ -4,16 +4,17 @@ use crate::core::crypto::{
 use crate::core::gcode_parser::GcodeFilamentMap;
 use crate::core::spool_engine::{
     build_partial_split_quotas, check_low_quota_alerts, compute_friend_balance,
-    compute_usage_deductions, evaluate_pre_print, reconcile_ace_slots, AceSyncAction,
-    FriendBalanceSummary, LowQuotaAlert, PrePrintWarning, PrintAssignment, PrintLogPayload,
-    PrintLogStatus, QuotaInitSpec, SplitAllocationMode, Spool, DEFAULT_ACE_SPOOL_GRAMS,
-    DEFAULT_LOW_THRESHOLD_GRAMS,
+    compute_usage_deductions, evaluate_pre_print, reconcile_ace_slots, round2,
+    split_user_deductions, AceSyncAction, FriendBalanceSummary, LowQuotaAlert, PrePrintWarning,
+    PrintAssignment, PrintLogPayload, PrintLogStatus, QuotaInitSpec, SplitAllocationMode, Spool,
+    SpoolDeductionPlan, DEFAULT_ACE_SPOOL_GRAMS, DEFAULT_LOW_THRESHOLD_GRAMS,
 };
 use crate::lifecycle::ipc_server::data_dir;
 use crate::lifecycle::slicer_watcher::{discover_slicer_path, notify_smart_exit_ready};
 use crate::lifecycle::tray::update_tray_tooltip;
 use crate::printer::anycubic_cloud::{
-    AceSlotReading, AnycubicCloudClient, AnycubicPrinterSummary, TokenRefreshCallback,
+    AceSlotReading, AnycubicCloudClient, AnycubicPrinterSummary, CloudProjectRecord,
+    TokenRefreshCallback, DEFAULT_HISTORY_SINCE_TS,
 };
 use crate::printer::mock::{MockController, MockPrinterClient};
 use crate::printer::{PrinterClient, PrinterState, PrinterTelemetry};
@@ -23,10 +24,15 @@ use crate::supabase_sync::client::{
     DEFAULT_SUPABASE_PUBLISHABLE_KEY, DEFAULT_SUPABASE_URL,
 };
 use crate::supabase_sync::offline_queue::OfflineQueue;
+use crate::telegram::{
+    answer_callback, build_assignment_keyboard, edit_telegram_message, fetch_telegram_updates,
+    format_cloud_project_message, send_telegram_message,
+};
+use crate::updater::{check_github_update, UpdateInfo};
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -40,10 +46,12 @@ fn default_true() -> bool {
     true
 }
 
+fn default_history_since_ts() -> i64 {
+    DEFAULT_HISTORY_SINCE_TS
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
-    pub kobra_ip: String,
-    pub allow_self_signed_tls: bool,
     pub use_mock_printer: bool,
     pub slicer_path: String,
     pub default_low_threshold_grams: f64,
@@ -53,13 +61,19 @@ pub struct AppSettings {
     pub remember_group_key: bool,
     pub supabase_url: String,
     pub supabase_publishable_key: String,
+    #[serde(default = "default_history_since_ts")]
+    pub history_since_ts: i64,
+    #[serde(default)]
+    pub telegram_bot_token: String,
+    #[serde(default)]
+    pub telegram_chat_id: Option<i64>,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            kobra_ip: String::new(),
-            allow_self_signed_tls: true,
             use_mock_printer: false,
             slicer_path: discover_slicer_path()
                 .map(|p| p.to_string_lossy().to_string())
@@ -70,6 +84,10 @@ impl Default for AppSettings {
             remember_group_key: true,
             supabase_url: DEFAULT_SUPABASE_URL.to_string(),
             supabase_publishable_key: DEFAULT_SUPABASE_PUBLISHABLE_KEY.to_string(),
+            history_since_ts: DEFAULT_HISTORY_SINCE_TS,
+            telegram_bot_token: String::new(),
+            telegram_chat_id: None,
+            auto_check_updates: true,
         }
     }
 }
@@ -83,6 +101,8 @@ pub struct DecryptedLogEntry {
     pub user_display_name: String,
     pub status: String,
     pub grams_deducted: f64,
+    #[serde(default)]
+    pub reverted_log_id: Option<Uuid>,
     pub created_at: DateTime<Utc>,
     pub payload: Option<PrintLogPayload>,
     pub decrypt_error: Option<String>,
@@ -102,6 +122,7 @@ pub struct BootstrapSnapshot {
     pub anycubic_token_expired: bool,
     pub selected_printer_id: Option<String>,
     pub cloud_printers: Vec<AnycubicPrinterSummary>,
+    pub pending_cloud_projects: Vec<CloudProjectRecord>,
     pub active_print_claim: Option<ActivePrintClaim>,
     pub spools: Vec<Spool>,
     pub logs: Vec<DecryptedLogEntry>,
@@ -114,8 +135,11 @@ pub struct BootstrapSnapshot {
     pub last_auth_error: Option<String>,
     pub autostart_enabled: bool,
     pub pending_sync_count: usize,
+    pub dead_letter_count: usize,
+    pub last_sync_at: Option<DateTime<Utc>>,
     pub pending_exit_after_print: bool,
     pub hook_command: String,
+    pub available_update: Option<UpdateInfo>,
 }
 
 pub struct AppState {
@@ -128,6 +152,8 @@ pub struct AppState {
     pub cipher: RwLock<Option<GroupCipher>>,
     pub anycubic_token: RwLock<Option<AnycubicTokenSecret>>,
     pub cloud_printers: RwLock<Vec<AnycubicPrinterSummary>>,
+    pub pending_cloud_projects: RwLock<Vec<CloudProjectRecord>>,
+    pub telegram_notified_ids: RwLock<HashSet<String>>,
     pub active_print_claim: RwLock<Option<ActivePrintClaim>>,
     pub spools: RwLock<Vec<Spool>>,
     pub logs: RwLock<Vec<DecryptedLogEntry>>,
@@ -139,9 +165,7 @@ pub struct AppState {
     pub mock_controller: MockController,
     pub supabase: RwLock<SupabaseClient>,
     pub offline_queue: OfflineQueue,
-    pub trace_enabled: Arc<AtomicBool>,
-    pub trace_buffer: Arc<RwLock<VecDeque<String>>>,
-    pub linked_slicer_pid: Option<u32>,
+    pub linked_slicer_pid: RwLock<Option<u32>>,
     pub printer_task_shutdown: RwLock<Option<watch::Sender<bool>>>,
     pub sync_notify: Arc<Notify>,
     pub pending_exit_after_print: AtomicBool,
@@ -150,6 +174,8 @@ pub struct AppState {
     pub last_live_telemetry_push: RwLock<Option<(std::time::Instant, PrinterState)>>,
     pub last_ace_snapshot: RwLock<Option<(String, bool, Vec<AceSlotReading>)>>,
     pub ace_sync_lock: tokio::sync::Mutex<()>,
+    pub available_update: RwLock<Option<UpdateInfo>>,
+    pub last_sync_at: RwLock<Option<DateTime<Utc>>>,
 }
 
 impl AppState {
@@ -199,6 +225,8 @@ impl AppState {
             cipher: RwLock::new(None),
             anycubic_token: RwLock::new(cached_anycubic),
             cloud_printers: RwLock::new(Vec::new()),
+            pending_cloud_projects: RwLock::new(Vec::new()),
+            telegram_notified_ids: RwLock::new(HashSet::new()),
             active_print_claim: RwLock::new(None),
             spools: RwLock::new(Vec::new()),
             logs: RwLock::new(Vec::new()),
@@ -210,9 +238,7 @@ impl AppState {
             mock_controller,
             supabase: RwLock::new(supabase),
             offline_queue,
-            trace_enabled: Arc::new(AtomicBool::new(false)),
-            trace_buffer: Arc::new(RwLock::new(VecDeque::with_capacity(80))),
-            linked_slicer_pid,
+            linked_slicer_pid: RwLock::new(linked_slicer_pid),
             printer_task_shutdown: RwLock::new(None),
             sync_notify: Arc::new(Notify::new()),
             pending_exit_after_print: AtomicBool::new(false),
@@ -221,6 +247,8 @@ impl AppState {
             last_live_telemetry_push: RwLock::new(None),
             last_ace_snapshot: RwLock::new(None),
             ace_sync_lock: tokio::sync::Mutex::new(()),
+            available_update: RwLock::new(None),
+            last_sync_at: RwLock::new(None),
         })
     }
 
@@ -232,6 +260,7 @@ impl AppState {
         *self.cipher.write().await = None;
         *self.anycubic_token.write().await = None;
         *self.cloud_printers.write().await = Vec::new();
+        *self.pending_cloud_projects.write().await = Vec::new();
         *self.active_print_claim.write().await = None;
         *self.active_group.write().await = None;
         *self.groups.write().await = Vec::new();
@@ -564,10 +593,9 @@ impl AppState {
 
         let mut spools = supa.fetch_spools_with_quotas(group_id, &members).await?;
 
-        // Apply any still-pending offline deductions locally so UI never flickers stale totals
-        self.apply_pending_deductions_locally(&mut spools);
-
+        // Save raw remote spools BEFORE applying pending offline deductions so offline restarts never double-deduct
         let _ = self.offline_queue.save_cached_spools(group_id, &spools);
+        self.apply_pending_deductions_locally(&mut spools);
         *self.spools.write().await = spools;
 
         let encrypted_logs = supa.fetch_encrypted_logs(group_id).await?;
@@ -582,6 +610,7 @@ impl AppState {
         }
 
         let _ = self.recompute_pre_print_warnings().await;
+        *self.last_sync_at.write().await = Some(Utc::now());
 
         Ok(())
     }
@@ -647,6 +676,25 @@ impl AppState {
         }
     }
 
+    async fn collect_known_cloud_ids(&self, group_id: Uuid, fallback_logs: &[EncryptedLogRow]) -> HashSet<String> {
+        let supa = self.supabase.read().await.clone();
+        let mut known: HashSet<String> = match supa.fetch_logged_cloud_project_ids(group_id).await {
+            Ok(ids) => ids.into_iter().collect(),
+            Err(_) => fallback_logs
+                .iter()
+                .filter_map(|l| l.cloud_project_id.clone())
+                .collect(),
+        };
+        if let Ok(pending) = self.offline_queue.list_pending() {
+            for op in pending {
+                if let Some(cid) = op.payload.p_cloud_project_id {
+                    known.insert(cid);
+                }
+            }
+        }
+        known
+    }
+
     async fn reconcile_recent_cloud_projects(&self, existing_logs: &[EncryptedLogRow]) {
         if self.settings.read().await.use_mock_printer {
             return;
@@ -654,90 +702,231 @@ impl AppState {
         if self.anycubic_token.read().await.is_none() {
             return;
         }
-        let Ok(client) = self.build_cloud_client().await else {
-            return;
-        };
-        let Ok(projects) = client.fetch_recent_projects().await else {
-            return;
-        };
-
         let Some(group) = self.active_group.read().await.clone() else {
             return;
         };
-        let Some(sess) = self.session.read().await.clone() else {
+        let Ok(client) = self.build_cloud_client().await else {
             return;
         };
-        let Some(cipher) = self.cipher.read().await.clone() else {
+        let settings = self.settings.read().await.clone();
+        let since_ts = if group.history_since_ts > 0 {
+            group.history_since_ts
+        } else {
+            settings.history_since_ts
+        };
+        let Ok(projects) = client.fetch_projects_since(since_ts, 4).await else {
             return;
         };
-        let spools = self.spools.read().await.clone();
-        if spools.is_empty() {
-            return;
-        }
 
-        let pending_cloud_ids: std::collections::HashSet<String> = self
-            .offline_queue
-            .list_pending()
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|p| p.payload.p_cloud_project_id)
-            .collect();
-        let active_claim = self.active_print_claim.read().await.clone();
+        let known_ids = self.collect_known_cloud_ids(group.id, existing_logs).await;
+        let dismissed: HashSet<&str> = group.dismissed_cloud_ids.iter().map(|s| s.as_str()).collect();
 
-        // Reconcile up to the last 5 finished/cancelled Cloud projects not yet logged
-        for proj in projects
+        let pending: Vec<CloudProjectRecord> = projects
             .into_iter()
             .filter(|p| matches!(p.state, PrinterState::Completed | PrinterState::Cancelled))
-            .take(5)
-        {
-            if proj.used_grams <= 0.05 {
+            .filter(|p| !known_ids.contains(&p.project_id))
+            .filter(|p| !dismissed.contains(p.project_id.as_str()))
+            .collect();
+
+        *self.pending_cloud_projects.write().await = pending.clone();
+        self.notify_telegram_pending(&pending).await;
+    }
+
+    pub async fn notify_telegram_pending(&self, pending: &[CloudProjectRecord]) {
+        let settings = self.settings.read().await.clone();
+        let token = settings.telegram_bot_token.trim().to_string();
+        let Some(chat_id) = settings.telegram_chat_id else {
+            return;
+        };
+        if token.is_empty() || pending.is_empty() {
+            return;
+        }
+        let members = self.group_members.read().await.clone();
+        let users: Vec<String> = members.iter().map(|m| m.display_name.clone()).collect();
+        let http = reqwest::Client::new();
+        let mut notified = self.telegram_notified_ids.write().await;
+
+        for proj in pending.iter().take(10) {
+            if notified.contains(&proj.project_id) {
                 continue;
             }
-            let already_logged = existing_logs
+            let text = format_cloud_project_message(proj, &users);
+            let kb = build_assignment_keyboard(&proj.project_id, &users);
+            if send_telegram_message(&http, &token, chat_id, &text, Some(kb))
+                .await
+                .is_some()
+            {
+                notified.insert(proj.project_id.clone());
+            }
+        }
+    }
+
+    pub async fn refresh_cloud_history(&self) -> Result<Vec<CloudProjectRecord>> {
+        let client = self.build_cloud_client().await?;
+        let group = self
+            .active_group
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| anyhow!("Nessun gruppo attivo"))?;
+        let settings = self.settings.read().await.clone();
+        let since_ts = if group.history_since_ts > 0 {
+            group.history_since_ts
+        } else {
+            settings.history_since_ts
+        };
+        let projects = client.fetch_projects_since(since_ts, 4).await?;
+        let existing_logs = self
+            .offline_queue
+            .load_cached_logs(group.id)
+            .unwrap_or_default();
+        let known_ids = self.collect_known_cloud_ids(group.id, &existing_logs).await;
+        let dismissed: HashSet<&str> = group.dismissed_cloud_ids.iter().map(|s| s.as_str()).collect();
+
+        let pending: Vec<CloudProjectRecord> = projects
+            .into_iter()
+            .filter(|p| matches!(p.state, PrinterState::Completed | PrinterState::Cancelled))
+            .filter(|p| !known_ids.contains(&p.project_id))
+            .filter(|p| !dismissed.contains(p.project_id.as_str()))
+            .collect();
+
+        *self.pending_cloud_projects.write().await = pending.clone();
+        self.notify_telegram_pending(&pending).await;
+        Ok(pending)
+    }
+
+    pub async fn import_cloud_project(
+        &self,
+        project_id: &str,
+        assignment: PrintAssignment,
+        override_spool_id: Option<Uuid>,
+    ) -> Result<()> {
+        let proj = {
+            let guard = self.pending_cloud_projects.read().await;
+            guard
                 .iter()
-                .any(|l| l.cloud_project_id.as_deref() == Some(proj.project_id.as_str()))
-                || pending_cloud_ids.contains(&proj.project_id);
-            if already_logged {
-                continue;
-            }
-            let status = if proj.state == PrinterState::Cancelled {
-                PrintLogStatus::Cancelled
-            } else {
-                PrintLogStatus::Completed
-            };
+                .find(|p| p.project_id == project_id)
+                .cloned()
+                .ok_or_else(|| anyhow!("Stampa Cloud non trovata o già assegnata"))?
+        };
+        let group = self
+            .active_group
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| anyhow!("Nessun gruppo attivo"))?;
+        let sess = self
+            .session
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| anyhow!("Nessuna sessione attiva"))?;
+        let cipher = self
+            .cipher
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| anyhow!("Sblocca il gruppo prima di importare"))?;
 
-            let matching_claim = active_claim
-                .as_ref()
-                .filter(|c| c.cloud_project_id.as_deref() == Some(proj.project_id.as_str()));
+        let spools = self.spools.read().await.clone();
+        let active_spools: Vec<Spool> = spools.iter().filter(|s| !s.archived).cloned().collect();
+        if active_spools.is_empty() {
+            return Err(anyhow!("Nessuna bobina attiva su cui registrare i grammi"));
+        }
 
-            let assignment = if let Some(claim) = matching_claim {
-                if claim.split_mode == "shared_50_50" {
-                    PrintAssignment::Split5050
-                } else if claim.claimed_by_user_id == sess.user_id {
-                    PrintAssignment::SelfUser
-                } else {
-                    PrintAssignment::PartnerUser
+        let members = self.group_members.read().await.clone();
+        let partner_uid = members
+            .iter()
+            .find(|m| m.user_id != sess.user_id)
+            .map(|m| m.user_id);
+
+        let status = if proj.state == PrinterState::Cancelled {
+            PrintLogStatus::Cancelled
+        } else {
+            PrintLogStatus::Completed
+        };
+
+        let plans: Vec<SpoolDeductionPlan> = if let Some(sid) = override_spool_id {
+            let target = active_spools
+                .iter()
+                .find(|s| s.id == sid)
+                .cloned()
+                .ok_or_else(|| anyhow!("Bobina selezionata non trovata"))?;
+            let actual = round2(proj.used_grams.max(0.0));
+            let expected = round2(proj.estimated_grams.max(actual));
+            vec![SpoolDeductionPlan {
+                spool_id: target.id,
+                spool_name: target.name.clone(),
+                ace_slot: target.ace_slot,
+                expected_grams: expected,
+                actual_grams: actual,
+                saved_grams: round2((expected - actual).max(0.0)),
+                user_deductions: split_user_deductions(
+                    actual,
+                    assignment,
+                    sess.user_id,
+                    partner_uid,
+                ),
+            }]
+        } else if !proj.materials.is_empty() {
+            // Multi-color / multi-slot ACE Pro distribution: match 1-based mat.slot directly against spool.ace_slot
+            let mut by_spool: BTreeMap<Uuid, (Spool, f64, f64)> = BTreeMap::new();
+            for mat in &proj.materials {
+                if mat.counted_grams <= 0.01 && mat.estimated_grams <= 0.01 {
+                    continue;
                 }
-            } else {
-                *self.print_assignment.read().await
-            };
-
-            let claimed_slot_0based = matching_claim
-                .and_then(|c| c.spool_id)
-                .and_then(|sid| spools.iter().find(|s| s.id == sid && !s.archived))
-                .and_then(|s| s.ace_slot)
-                .map(|s| s.saturating_sub(1));
-            let target_slot_0based = claimed_slot_0based.or(proj.active_slot).unwrap_or(0);
-
-            let members = self.group_members.read().await.clone();
-            let partner_uid = members
-                .iter()
-                .find(|m| m.user_id != sess.user_id)
-                .map(|m| m.user_id);
-
-            let plans = compute_usage_deductions(
+                let matched = active_spools
+                    .iter()
+                    .find(|s| s.ace_slot == Some(mat.slot))
+                    .or_else(|| {
+                        active_spools
+                            .iter()
+                            .find(|s| s.material.eq_ignore_ascii_case(&mat.material_type))
+                    })
+                    .unwrap_or(&active_spools[0]);
+                let entry = by_spool
+                    .entry(matched.id)
+                    .or_insert_with(|| (matched.clone(), 0.0, 0.0));
+                entry.1 += mat.estimated_grams.max(mat.counted_grams);
+                entry.2 += mat.counted_grams;
+            }
+            if by_spool.is_empty() && proj.used_grams > 0.01 {
+                let target = &active_spools[0];
+                by_spool.insert(
+                    target.id,
+                    (
+                        target.clone(),
+                        proj.estimated_grams.max(proj.used_grams),
+                        proj.used_grams,
+                    ),
+                );
+            }
+            by_spool
+                .into_values()
+                .map(|(sp, exp_sum, act_sum)| {
+                    let actual = round2(act_sum);
+                    let expected = round2(exp_sum.max(actual));
+                    SpoolDeductionPlan {
+                        spool_id: sp.id,
+                        spool_name: sp.name,
+                        ace_slot: sp.ace_slot,
+                        expected_grams: expected,
+                        actual_grams: actual,
+                        saved_grams: round2((expected - actual).max(0.0)),
+                        user_deductions: split_user_deductions(
+                            actual,
+                            assignment,
+                            sess.user_id,
+                            partner_uid,
+                        ),
+                    }
+                })
+                .collect()
+        } else {
+            let slot_0based = proj.active_slot.unwrap_or(0);
+            compute_usage_deductions(
                 None,
-                &spools,
+                &active_spools,
                 status,
                 if status == PrintLogStatus::Cancelled {
                     Some(proj.current_layer)
@@ -745,51 +934,96 @@ impl AppState {
                     None
                 },
                 proj.used_grams,
-                target_slot_0based,
+                slot_0based,
                 assignment,
                 sess.user_id,
                 partner_uid,
-            );
+            )
+        };
 
-            for plan in plans {
-                let payload = PrintLogPayload {
-                    filename: proj.filename.clone(),
-                    total_layers: proj.total_layers,
-                    stopped_at_layer: if status == PrintLogStatus::Cancelled {
-                        Some(proj.current_layer)
-                    } else {
-                        None
-                    },
-                    slot_breakdown_grams: BTreeMap::new(),
-                    expected_grams: plan.expected_grams,
-                    actual_grams: plan.actual_grams,
-                    saved_grams: plan.saved_grams,
-                    assignment,
-                    stop_reason: if status == PrintLogStatus::Cancelled {
-                        format!("Riconciliata Cloud (stop layer {})", proj.current_layer)
-                    } else {
-                        "Riconciliata da storico Anycubic Cloud".to_string()
-                    },
-                    notes: "Sync Cloud".to_string(),
-                };
-                let aad = format!("{}:{}", group.id, plan.spool_id);
-                if let Ok(blob) = cipher.encrypt_json(&payload, aad.as_bytes()) {
-                    let rpc = RecordUsageRpcPayload {
-                        p_log_id: Uuid::new_v4(),
-                        p_group_id: group.id,
-                        p_spool_id: plan.spool_id,
-                        p_status: status.as_db_str().to_string(),
-                        p_grams_deducted: plan.actual_grams,
-                        p_encrypted_payload: blob.ciphertext_b64,
-                        p_nonce: blob.nonce_b64,
-                        p_deductions: plan.user_deductions,
-                        p_cloud_project_id: Some(proj.project_id.clone()),
-                    };
-                    let _ = self.offline_queue.enqueue_usage(&rpc);
-                    self.sync_notify.notify_one();
+        for plan in &plans {
+            let mut slot_breakdown = BTreeMap::new();
+            if let Some(slot_1based) = plan.ace_slot {
+                slot_breakdown.insert(slot_1based.saturating_sub(1), plan.actual_grams);
+            }
+            let payload = PrintLogPayload {
+                filename: proj.filename.clone(),
+                total_layers: proj.total_layers,
+                stopped_at_layer: if status == PrintLogStatus::Cancelled {
+                    Some(proj.current_layer)
+                } else {
+                    None
+                },
+                slot_breakdown_grams: slot_breakdown,
+                expected_grams: plan.expected_grams,
+                actual_grams: plan.actual_grams,
+                saved_grams: plan.saved_grams,
+                assignment,
+                stop_reason: if status == PrintLogStatus::Cancelled {
+                    format!("Storico Cloud (stop {:.0}%)", proj.progress_pct)
+                } else {
+                    "Importata da storico Anycubic Cloud".to_string()
+                },
+                notes: "Sync Cloud".to_string(),
+                undo_deductions: Some(plan.user_deductions.clone()),
+            };
+            let aad = format!("{}:{}", group.id, plan.spool_id);
+            let blob = cipher.encrypt_json(&payload, aad.as_bytes())?;
+            let rpc = RecordUsageRpcPayload {
+                p_log_id: Uuid::new_v4(),
+                p_group_id: group.id,
+                p_spool_id: plan.spool_id,
+                p_status: status.as_db_str().to_string(),
+                p_grams_deducted: plan.actual_grams,
+                p_encrypted_payload: blob.ciphertext_b64,
+                p_nonce: blob.nonce_b64,
+                p_deductions: plan.user_deductions.clone(),
+                p_cloud_project_id: Some(proj.project_id.clone()),
+            };
+            self.offline_queue.enqueue_usage(&rpc)?;
+
+            let mut spools_guard = self.spools.write().await;
+            if let Some(s) = spools_guard.iter_mut().find(|s| s.id == plan.spool_id) {
+                for d in &plan.user_deductions {
+                    if let Some(q) = s.quotas.iter_mut().find(|q| q.user_id == d.user_id) {
+                        q.remaining_grams = round2(q.remaining_grams - d.grams);
+                    }
                 }
             }
         }
+
+        self.pending_cloud_projects
+            .write()
+            .await
+            .retain(|p| p.project_id != project_id);
+        self.sync_notify.notify_one();
+        let _ = self.flush_offline_queue_once().await;
+        Ok(())
+    }
+
+    pub async fn dismiss_cloud_project(&self, project_id: &str) -> Result<()> {
+        let group = self
+            .active_group
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| anyhow!("Nessun gruppo attivo"))?;
+        let supa = self.supabase.read().await.clone();
+        let updated_group = supa
+            .dismiss_cloud_project(group.id, project_id)
+            .await?;
+        *self.active_group.write().await = Some(updated_group.clone());
+        {
+            let mut groups = self.groups.write().await;
+            if let Some(slot) = groups.iter_mut().find(|g| g.id == updated_group.id) {
+                *slot = updated_group;
+            }
+        }
+        self.pending_cloud_projects
+            .write()
+            .await
+            .retain(|p| p.project_id != project_id);
+        Ok(())
     }
 
     pub async fn rebuild_decrypted_logs(&self, rows: &[EncryptedLogRow]) {
@@ -836,6 +1070,7 @@ impl AppState {
                 user_display_name,
                 status: row.status.clone(),
                 grams_deducted: row.grams_deducted,
+                reverted_log_id: row.reverted_log_id,
                 created_at: row.created_at,
                 payload,
                 decrypt_error,
@@ -925,10 +1160,22 @@ impl AppState {
                     synced_any = true;
                 }
                 Err(err) => {
-                    warn!("Sync coda offline rimandato per {}: {err}", op.log_id);
-                    let _ = self
-                        .offline_queue
-                        .mark_retry_error(op.log_id, &err.to_string());
+                    let err_msg = err.to_string();
+                    let is_permanent = err_msg.contains("(400")
+                        || err_msg.contains("(403")
+                        || err_msg.contains("(404")
+                        || err_msg.contains("(422")
+                        || op.retry_count >= 10;
+                    if is_permanent {
+                        warn!(
+                            "Operazione offline {} spostata in dead-letter dopo {} tentativi: {err_msg}",
+                            op.log_id, op.retry_count
+                        );
+                        let _ = self.offline_queue.mark_dead_letter(op.log_id, &err_msg);
+                    } else {
+                        warn!("Sync coda offline rimandato per {}: {err_msg}", op.log_id);
+                        let _ = self.offline_queue.mark_retry_error(op.log_id, &err_msg);
+                    }
                 }
             }
         }
@@ -970,16 +1217,22 @@ impl AppState {
             .clone()
             .unwrap_or_else(|| "stampa.gcode".to_string());
         let sig = format!("{}:{}:{:?}", fname, curr.current_layer, curr.state);
-        {
-            let mut guard = self.recorded_job_signature.write().await;
-            if guard.as_deref() == Some(sig.as_str()) {
-                return;
-            }
-            *guard = Some(sig);
+        if self.recorded_job_signature.read().await.as_deref() == Some(sig.as_str()) {
+            return;
         }
 
-        if let Err(err) = self.record_finished_print(app, curr).await {
-            error!("Errore registrazione stampa terminata: {err}");
+        if self.cipher.read().await.is_none() {
+            warn!("Stampa terminata a gruppo bloccato: lascio signature libera per recupero al prossimo sblocco");
+            return;
+        }
+
+        match self.record_finished_print(app, curr).await {
+            Ok(()) => {
+                *self.recorded_job_signature.write().await = Some(sig);
+            }
+            Err(err) => {
+                error!("Errore registrazione stampa terminata: {err}");
+            }
         }
 
         if self.pending_exit_after_print.load(Ordering::SeqCst) {
@@ -1193,6 +1446,7 @@ impl AppState {
                         "ace_auto",
                         true,
                         partner_reserved,
+                        None,
                     )
                     .await?;
                 }
@@ -1240,7 +1494,8 @@ impl AppState {
             _ => PrintLogStatus::Completed,
         };
 
-        let map = self.active_gcode_map.read().await.clone();
+        let raw_map = self.active_gcode_map.read().await.clone();
+        let map = raw_map.filter(|m| gcode_filenames_match(curr.filename.as_deref(), &m.filename));
         let spools = self.spools.read().await.clone();
         let assignment = *self.print_assignment.read().await;
         let members = self.group_members.read().await.clone();
@@ -1305,6 +1560,7 @@ impl AppState {
                 } else {
                     String::new()
                 },
+                undo_deductions: Some(plan.user_deductions.clone()),
             };
 
             let aad = format!("{}:{}", group.id, plan.spool_id);
@@ -1410,7 +1666,11 @@ impl AppState {
         let last_auth_error = self.last_auth_error.read().await.clone();
         let autostart_enabled = is_autostart_enabled();
         let pending_sync_count = self.offline_queue.pending_count().unwrap_or(0);
+        let dead_letter_count = self.offline_queue.dead_letter_count().unwrap_or(0);
         let pending_exit_after_print = self.pending_exit_after_print.load(Ordering::SeqCst);
+        let pending_cloud_projects = self.pending_cloud_projects.read().await.clone();
+        let available_update = self.available_update.read().await.clone();
+        let last_sync_at = *self.last_sync_at.read().await;
 
         let hook_exe = std::env::current_exe()
             .ok()
@@ -1430,6 +1690,7 @@ impl AppState {
             anycubic_token_expired,
             selected_printer_id,
             cloud_printers,
+            pending_cloud_projects,
             active_print_claim,
             spools,
             logs,
@@ -1442,8 +1703,11 @@ impl AppState {
             last_auth_error,
             autostart_enabled,
             pending_sync_count,
+            dead_letter_count,
+            last_sync_at,
             pending_exit_after_print,
             hook_command: format!("\"{}\"", hook_exe.display()),
+            available_update,
         }
     }
 
@@ -1537,7 +1801,7 @@ impl AppState {
         });
 
         // 2. Printer telemetry transition monitor
-        let app_tel = app;
+        let app_tel = app.clone();
         let mut rx = self.telemetry_rx.clone();
         tokio::spawn(async move {
             let mut prev = rx.borrow().clone();
@@ -1548,13 +1812,207 @@ impl AppState {
                 prev = curr;
             }
         });
+
+        // 3. Telegram bot long-polling loop (if bot token configured)
+        let app_tg = app.clone();
+        tokio::spawn(async move {
+            let http = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(25))
+                .build()
+                .unwrap_or_default();
+            let mut offset: i64 = 0;
+            loop {
+                let state = app_tg.state::<AppState>();
+                let settings = state.settings.read().await.clone();
+                let token = settings.telegram_bot_token.trim().to_string();
+                if token.is_empty() {
+                    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                    continue;
+                }
+                let updates = fetch_telegram_updates(&http, &token, offset).await;
+                if updates.is_empty() {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    continue;
+                }
+                for upd in updates {
+                    if let Some(uid) = upd.get("update_id").and_then(|v| v.as_i64()) {
+                        offset = offset.max(uid + 1);
+                    }
+                    if let Some(cb) = upd.get("callback_query") {
+                        let cb_id = cb.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                        let data = cb.get("data").and_then(|v| v.as_str()).unwrap_or("");
+                        let msg_id = cb
+                            .get("message")
+                            .and_then(|m| m.get("message_id"))
+                            .and_then(|v| v.as_i64());
+                        let chat_id = cb
+                            .get("message")
+                            .and_then(|m| m.get("chat"))
+                            .and_then(|c| c.get("id"))
+                            .and_then(|v| v.as_i64());
+                        let parts: Vec<&str> = data.split('|').collect();
+                        if parts.len() == 3 && parts[0] == "sp" {
+                            let action = parts[1];
+                            let pid = parts[2];
+                            let res = match action {
+                                "self" => state
+                                    .import_cloud_project(pid, PrintAssignment::SelfUser, None)
+                                    .await
+                                    .map(|_| "✅ Assegnata a te!"),
+                                "partner" => state
+                                    .import_cloud_project(pid, PrintAssignment::PartnerUser, None)
+                                    .await
+                                    .map(|_| "✅ Assegnata al tuo amico!"),
+                                "split5050" => state
+                                    .import_cloud_project(pid, PrintAssignment::Split5050, None)
+                                    .await
+                                    .map(|_| "✅ Divisa 50/50!"),
+                                "dismiss" => state
+                                    .dismiss_cloud_project(pid)
+                                    .await
+                                    .map(|_| "❌ Stampa esclusa."),
+                                _ => Ok("Comando ignorato"),
+                            };
+                            let reply_txt = match res {
+                                Ok(t) => t.to_string(),
+                                Err(e) => format!("⚠️ {e}"),
+                            };
+                            answer_callback(&http, &token, cb_id, &reply_txt).await;
+                            if let (Some(cid), Some(mid)) = (chat_id, msg_id) {
+                                edit_telegram_message(&http, &token, cid, mid, &reply_txt).await;
+                            }
+                            let snap = state.snapshot().await;
+                            let _ = app_tg.emit("state:updated", &snap);
+                        }
+                    } else if let Some(msg) = upd.get("message") {
+                        let chat_id = msg
+                            .get("chat")
+                            .and_then(|c| c.get("id"))
+                            .and_then(|v| v.as_i64());
+                        let text = msg.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
+                        if let Some(cid) = chat_id {
+                            if settings.telegram_chat_id.is_none() {
+                                state.settings.write().await.telegram_chat_id = Some(cid);
+                                let _ = state.persist_settings().await;
+                            }
+                            let cmd = text.split_whitespace().next().unwrap_or("");
+                            if cmd == "/start" || cmd == "/help" {
+                                let help = format!(
+                                    "👋 <b>SpoolSplit Telegram attivo!</b>\nChat ID: <code>{cid}</code>\nComandi: /bobine, /da_assegnare"
+                                );
+                                send_telegram_message(&http, &token, cid, &help, None).await;
+                            } else if cmd == "/bobine" {
+                                let spools = state.spools.read().await.clone();
+                                let mut lines = vec!["🧵 <b>Bobine Condivise</b>".to_string()];
+                                for s in spools.iter().filter(|s| !s.archived) {
+                                    let q_txt: Vec<String> = s
+                                        .quotas
+                                        .iter()
+                                        .map(|q| format!("{}: {:.1}g", q.display_name, q.remaining_grams))
+                                        .collect();
+                                    lines.push(format!(
+                                        "• <b>{}</b> ({}) — {}",
+                                        s.name,
+                                        s.material,
+                                        q_txt.join(" | ")
+                                    ));
+                                }
+                                send_telegram_message(&http, &token, cid, &lines.join("\n"), None)
+                                    .await;
+                            } else if cmd == "/da_assegnare" {
+                                let _ = state.refresh_cloud_history().await;
+                                let pending = state.pending_cloud_projects.read().await.clone();
+                                if pending.is_empty() {
+                                    send_telegram_message(
+                                        &http,
+                                        &token,
+                                        cid,
+                                        "✨ Nessuna stampa da assegnare!",
+                                        None,
+                                    )
+                                    .await;
+                                } else {
+                                    let users: Vec<String> = state
+                                        .group_members
+                                        .read()
+                                        .await
+                                        .iter()
+                                        .map(|m| m.display_name.clone())
+                                        .collect();
+                                    for p in pending.iter().take(10) {
+                                        let msg_txt = format_cloud_project_message(p, &users);
+                                        let kb = build_assignment_keyboard(&p.project_id, &users);
+                                        send_telegram_message(
+                                            &http,
+                                            &token,
+                                            cid,
+                                            &msg_txt,
+                                            Some(kb),
+                                        )
+                                        .await;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        // 4. GitHub Releases update check
+        let app_upd = app;
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+            let state = app_upd.state::<AppState>();
+            if !state.settings.read().await.auto_check_updates {
+                return;
+            }
+            if let Ok(info) = check_github_update().await {
+                let is_avail = info.update_available;
+                let latest = info.latest_version.clone();
+                *state.available_update.write().await = Some(info);
+                if is_avail {
+                    let _ = app_upd
+                        .notification()
+                        .builder()
+                        .title("Aggiornamento SpoolSplit disponibile")
+                        .body(format!("È disponibile la versione v{latest} su GitHub."))
+                        .show();
+                    let snap = state.snapshot().await;
+                    let _ = app_upd.emit("state:updated", &snap);
+                }
+            }
+        });
     }
+}
+
+fn gcode_filenames_match(curr_fname: Option<&str>, map_fname: &str) -> bool {
+    let Some(curr) = curr_fname.map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let normalize = |raw: &str| -> String {
+        let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
+        base.strip_suffix(".gcode.3mf")
+            .or_else(|| base.strip_suffix(".gcode"))
+            .or_else(|| base.strip_suffix(".gco"))
+            .unwrap_or(base)
+            .to_ascii_lowercase()
+    };
+    let a = normalize(curr);
+    let b = normalize(map_fname);
+    if a.is_empty() || b.is_empty() {
+        return true;
+    }
+    a == b || a.contains(&b) || b.contains(&a)
 }
 
 fn load_settings_from_disk() -> AppSettings {
     let path = data_dir().join("settings.json");
     if let Ok(raw) = std::fs::read_to_string(path) {
-        if let Ok(parsed) = serde_json::from_str::<AppSettings>(&raw) {
+        if let Ok(mut parsed) = serde_json::from_str::<AppSettings>(&raw) {
+            if parsed.history_since_ts == 1_765_386_045 {
+                parsed.history_since_ts = DEFAULT_HISTORY_SINCE_TS;
+            }
             return parsed;
         }
     }
@@ -1659,7 +2117,7 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::spool_engine::SpoolQuota;
+    use crate::core::spool_engine::{SpoolQuota, UserDeduction};
 
     fn test_state(base_url: String, db_path: &std::path::Path) -> AppState {
         let settings = AppSettings {
@@ -1681,6 +2139,8 @@ mod tests {
             cipher: RwLock::new(None),
             anycubic_token: RwLock::new(None),
             cloud_printers: RwLock::new(Vec::new()),
+            pending_cloud_projects: RwLock::new(Vec::new()),
+            telegram_notified_ids: RwLock::new(HashSet::new()),
             active_print_claim: RwLock::new(None),
             spools: RwLock::new(Vec::new()),
             logs: RwLock::new(Vec::new()),
@@ -1692,9 +2152,7 @@ mod tests {
             mock_controller,
             supabase: RwLock::new(supabase),
             offline_queue,
-            trace_enabled: Arc::new(AtomicBool::new(false)),
-            trace_buffer: Arc::new(RwLock::new(VecDeque::with_capacity(8))),
-            linked_slicer_pid: None,
+            linked_slicer_pid: RwLock::new(None),
             printer_task_shutdown: RwLock::new(None),
             sync_notify: Arc::new(Notify::new()),
             pending_exit_after_print: AtomicBool::new(false),
@@ -1703,6 +2161,8 @@ mod tests {
             last_live_telemetry_push: RwLock::new(None),
             last_ace_snapshot: RwLock::new(None),
             ace_sync_lock: tokio::sync::Mutex::new(()),
+            available_update: RwLock::new(None),
+            last_sync_at: RwLock::new(None),
         }
     }
 
@@ -1788,6 +2248,8 @@ mod tests {
                     connected_printer_name: None,
                     connected_printer_online: false,
                     ace_slots_snapshot: vec![],
+                    dismissed_cloud_ids: vec![],
+                    history_since_ts: 1_796_922_045,
                 }],
             )
             .unwrap();
@@ -1823,6 +2285,7 @@ mod tests {
                     archived: false,
                     needs_setup: false,
                     partner_reserved_remaining: Some(0.0),
+                    cost_eur: None,
                     updated_at: Utc::now(),
                     quotas: vec![SpoolQuota {
                         id: Uuid::new_v4(),
@@ -1859,6 +2322,139 @@ mod tests {
         assert_eq!(state.active_group.read().await.as_ref().unwrap().id, group_id);
         assert_eq!(state.spools.read().await.len(), 1);
         assert_eq!(state.spools.read().await[0].name, "PLA Bianco");
+        let _ = std::fs::remove_file(tmp);
+    }
+
+    #[tokio::test]
+    async fn sync_from_remote_does_not_double_deduct_pending_ops_on_offline_reload() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let user_id = Uuid::new_v4();
+        let group_id = Uuid::new_v4();
+        let spool_id = Uuid::new_v4();
+        let now_str = Utc::now().to_rfc3339();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let body = {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.contains("/rest/v1/groups") {
+                        serde_json::json!([{
+                            "id": group_id,
+                            "name": "Gruppo Sync",
+                            "invite_code": "SYNC1234",
+                            "kdf_salt": "c3Bvb2xzcGxpdHNhbHQxNg==",
+                            "key_canary": null,
+                            "key_canary_nonce": null,
+                            "created_by": user_id,
+                            "created_at": now_str,
+                            "dismissed_cloud_ids": [],
+                            "history_since_ts": 1_796_922_045
+                        }])
+                        .to_string()
+                    } else if req.contains("/rest/v1/group_members") {
+                        serde_json::json!([{
+                            "group_id": group_id,
+                            "user_id": user_id,
+                            "display_name": "Marco",
+                            "role": "owner",
+                            "joined_at": now_str
+                        }])
+                        .to_string()
+                    } else if req.contains("/rest/v1/spools") {
+                        serde_json::json!([{
+                            "id": spool_id,
+                            "group_id": group_id,
+                            "name": "PETG Giallo",
+                            "material": "PETG",
+                            "color_hex": "#FFEC3D",
+                            "initial_total_grams": 1000.0,
+                            "ace_slot": 1,
+                            "last_ace_slot": 1,
+                            "ace_sku": null,
+                            "source": "manual",
+                            "low_threshold_grams": 50.0,
+                            "archived": false,
+                            "needs_setup": false,
+                            "partner_reserved_remaining": 0.0,
+                            "cost_eur": 19.99,
+                            "updated_at": now_str,
+                            "spool_quotas": [{
+                                "id": Uuid::new_v4(),
+                                "spool_id": spool_id,
+                                "user_id": user_id,
+                                "initial_grams": 500.0,
+                                "remaining_grams": 500.0,
+                                "updated_at": now_str
+                            }]
+                        }])
+                        .to_string()
+                    } else if req.contains("/rest/v1/encrypted_print_logs") {
+                        "[]".to_string()
+                    } else if req.contains("/rest/v1/active_print_claim") {
+                        "[]".to_string()
+                    } else {
+                        "[]".to_string()
+                    }
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let tmp = std::env::temp_dir().join(format!("spoolsplit_nodbl_{}.db", Uuid::new_v4()));
+        let state = test_state(format!("http://{addr}"), &tmp);
+        state
+            .supabase
+            .read()
+            .await
+            .set_session(Some(AuthSession {
+                access_token: "eyJhbGciOiJIUzI1NiJ9.valid.sig".to_string(),
+                refresh_token: "ref".to_string(),
+                expires_at: Utc::now() + ChronoDuration::hours(1),
+                user_id,
+                email: "marco@example.com".to_string(),
+            }))
+            .await;
+
+        // Pending offline deduction of 30g
+        state
+            .offline_queue
+            .enqueue_usage(&RecordUsageRpcPayload {
+                p_log_id: Uuid::new_v4(),
+                p_group_id: group_id,
+                p_spool_id: spool_id,
+                p_status: "completed".to_string(),
+                p_grams_deducted: 30.0,
+                p_encrypted_payload: "ct".to_string(),
+                p_nonce: "iv".to_string(),
+                p_deductions: vec![UserDeduction {
+                    user_id,
+                    grams: 30.0,
+                }],
+                p_cloud_project_id: None,
+            })
+            .unwrap();
+
+        state.sync_from_remote(group_id).await.unwrap();
+        assert_eq!(state.spools.read().await[0].quotas[0].remaining_grams, 470.0);
+
+        // Now simulate offline restart loading from SQLite cache: must STILL be 470g (not 440g!)
+        state.load_offline_cache_for_user(user_id).await;
+        assert_eq!(state.spools.read().await[0].quotas[0].remaining_grams, 470.0);
         let _ = std::fs::remove_file(tmp);
     }
 }

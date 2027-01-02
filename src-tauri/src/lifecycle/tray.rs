@@ -1,10 +1,13 @@
 use crate::printer::{PrinterState, PrinterTelemetry};
+use crate::state::AppState;
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager};
 
 pub const TRAY_ID: &str = "spoolsplit-tray";
+
+pub struct TrayStatusMenuItem(pub MenuItem<tauri::Wry>);
 
 pub fn setup_tray(app: &AppHandle) -> tauri::Result<TrayIcon> {
     let show_item = MenuItem::with_id(app, "show", "Apri SpoolSplit", true, None::<&str>)?;
@@ -18,6 +21,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<TrayIcon> {
     )?;
     let quit_item = MenuItem::with_id(app, "quit", "Esci", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show_item, &hide_item, &status_item, &quit_item])?;
+    app.manage(TrayStatusMenuItem(status_item));
 
     let icon = Image::from_bytes(include_bytes!("../../icons/tray.png"))?;
 
@@ -28,7 +32,18 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<TrayIcon> {
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => show_main_window(app),
             "hide" => hide_main_window(app),
-            "quit" => app.exit(0),
+            "quit" => {
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let state = handle.state::<AppState>();
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(4),
+                        state.flush_offline_queue_once(),
+                    )
+                    .await;
+                    handle.exit(0);
+                });
+            }
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -87,5 +102,8 @@ pub fn update_tray_tooltip(app: &AppHandle, telemetry: &PrinterTelemetry, pendin
         PrinterState::Disconnected => "SpoolSplit · Stampante disconnessa".to_string(),
     };
 
-    let _ = tray.set_tooltip(Some(text));
+    let _ = tray.set_tooltip(Some(&text));
+    if let Some(status_item) = app.try_state::<TrayStatusMenuItem>() {
+        let _ = status_item.0.set_text(&text);
+    }
 }

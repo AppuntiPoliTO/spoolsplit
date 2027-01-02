@@ -34,7 +34,7 @@ pub fn spawn_slicer_watcher(app: AppHandle) {
             tokio::time::sleep(Duration::from_secs(2)).await;
 
             let state = app.state::<AppState>();
-            let linked_pid = state.linked_slicer_pid;
+            let linked_pid = *state.linked_slicer_pid.read().await;
             let sync_enabled = {
                 let settings = state.settings.read().await;
                 linked_pid.is_some() || settings.sync_lifecycle_with_slicer
@@ -51,14 +51,15 @@ pub fn spawn_slicer_watcher(app: AppHandle) {
                 ProcessRefreshKind::nothing(),
             );
 
+            let any_slicer_running = sys.processes().values().any(|proc_info| {
+                proc_info
+                    .name()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case("AnycubicSlicerNext.exe")
+            });
             let is_running = match linked_pid {
-                Some(pid) => sys.process(Pid::from_u32(pid)).is_some(),
-                None => sys.processes().values().any(|proc_info| {
-                    proc_info
-                        .name()
-                        .to_string_lossy()
-                        .eq_ignore_ascii_case("AnycubicSlicerNext.exe")
-                }),
+                Some(pid) => sys.process(Pid::from_u32(pid)).is_some() || any_slicer_running,
+                None => any_slicer_running,
             };
 
             if is_running {

@@ -4,6 +4,8 @@ pub mod lifecycle;
 pub mod printer;
 pub mod state;
 pub mod supabase_sync;
+pub mod telegram;
+pub mod updater;
 
 use lifecycle::ipc_server::{drain_incoming_maps, ensure_ipc_token, start_ipc_server};
 use lifecycle::slicer_watcher::spawn_slicer_watcher;
@@ -12,25 +14,33 @@ use state::AppState;
 use tauri::{Emitter, Manager};
 use tracing::warn;
 
-fn parse_cli_flags() -> (Option<u32>, bool, bool) {
+fn parse_cli_flags_from<I>(args: I) -> (Option<u32>, bool, bool)
+where
+    I: Iterator<Item = String>,
+{
     let mut linked_pid = None;
-    let mut show_on_start = false;
-    let mut autostart = false;
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
+    let mut background_only = false;
+    let mut force_show = false;
+    let mut iter = args.skip(1);
+    while let Some(arg) = iter.next() {
         if arg == "--linked-slicer-pid" {
-            if let Some(val) = args.next() {
+            if let Some(val) = iter.next() {
                 if let Ok(pid) = val.parse::<u32>() {
                     linked_pid = Some(pid);
                 }
             }
+        } else if arg == "--background" || arg == "--tray" || arg == "--autostart" {
+            background_only = true;
         } else if arg == "--show" {
-            show_on_start = true;
-        } else if arg == "--autostart" {
-            autostart = true;
+            force_show = true;
         }
     }
-    (linked_pid, show_on_start, autostart)
+    let show_on_start = force_show || (!background_only && linked_pid.is_none());
+    (linked_pid, show_on_start, background_only)
+}
+
+fn parse_cli_flags() -> (Option<u32>, bool, bool) {
+    parse_cli_flags_from(std::env::args())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -42,13 +52,23 @@ pub fn run() {
         )
         .init();
 
-    let (linked_pid, show_on_start, autostart) = parse_cli_flags();
+    let (linked_pid, show_on_start, _background_only) = parse_cli_flags();
     let app_state = AppState::init(linked_pid).expect("Inizializzazione AppState fallita");
 
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            show_main_window(app);
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            let (new_linked_pid, should_show, _bg) = parse_cli_flags_from(args.into_iter());
+            if let Some(pid) = new_linked_pid {
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let st = handle.state::<AppState>();
+                    *st.linked_slicer_pid.write().await = Some(pid);
+                });
+            }
+            if should_show {
+                show_main_window(app);
+            }
         }))
         .manage(app_state)
         .on_window_event(|window, event| {
@@ -61,7 +81,7 @@ pub fn run() {
         })
         .setup(move |app| {
             let _tray = setup_tray(app.handle())?;
-            if (linked_pid.is_none() && !autostart) || show_on_start {
+            if show_on_start {
                 show_main_window(app.handle());
             }
 
@@ -122,6 +142,9 @@ pub fn run() {
             commands::calibrate_spool,
             commands::settle_friend_balance,
             commands::adjust_spool_manual,
+            commands::undo_print_log,
+            commands::replace_ace_spool,
+            commands::fetch_logs_page,
             commands::set_print_assignment,
             commands::save_anycubic_cloud_config,
             commands::fetch_cloud_printers,
@@ -136,9 +159,12 @@ pub fn run() {
             commands::set_autostart_enabled,
             commands::detect_slicer_path,
             commands::launch_slicer_now,
-            commands::test_kobra_handshake,
-            commands::set_mqtt_trace,
-            commands::get_mqtt_trace,
+            commands::fetch_cloud_history,
+            commands::import_cloud_project,
+            commands::dismiss_cloud_project,
+            commands::set_group_history_since,
+            commands::check_for_updates,
+            commands::install_app_update,
             commands::mock_start_sample_print,
             commands::mock_step_layers,
             commands::mock_pause,

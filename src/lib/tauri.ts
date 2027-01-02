@@ -5,10 +5,12 @@ import type {
   AppSettings,
   BootstrapSnapshot,
   CloudDiagnosticReport,
+  DecryptedLogEntry,
   PrePrintWarning,
   PrintAssignment,
   PrinterTelemetry,
   SplitAllocationMode,
+  UpdateInfo,
 } from "../types";
 
 export const api = {
@@ -61,6 +63,7 @@ export const api = {
     actualRemainingGrams?: number | null;
     splitMode?: SplitAllocationMode | null;
     needsSetup?: boolean | null;
+    costEur?: number | null;
   }) => invoke<BootstrapSnapshot>("create_spool", args),
 
   updateSpool: (args: {
@@ -79,6 +82,7 @@ export const api = {
     aceSlot: number | null;
     lowThresholdGrams: number;
     needsSetup?: boolean | null;
+    costEur?: number | null;
   }) => invoke<BootstrapSnapshot>("update_spool_details", args),
 
   calibrateSpool: (args: {
@@ -99,6 +103,25 @@ export const api = {
     gramsDeltaDeduct: number;
     notes: string;
   }) => invoke<BootstrapSnapshot>("adjust_spool_manual", args),
+
+  undoPrintLog: (logId: string) =>
+    invoke<BootstrapSnapshot>("undo_print_log", { logId }),
+
+  replaceAceSpool: (args: {
+    oldSpoolId: string;
+    name: string;
+    material: string;
+    colorHex: string;
+    initialTotalGrams: number;
+    lowThresholdGrams: number;
+    myInitialGrams: number | null;
+    actualRemainingGrams?: number | null;
+    splitMode?: SplitAllocationMode | null;
+    costEur?: number | null;
+  }) => invoke<BootstrapSnapshot>("replace_ace_spool", args),
+
+  fetchLogsPage: (offset: number, limit: number) =>
+    invoke<DecryptedLogEntry[]>("fetch_logs_page", { offset, limit }),
 
   setPrintAssignment: (assignment: PrintAssignment) =>
     invoke<BootstrapSnapshot>("set_print_assignment", { assignment }),
@@ -126,9 +149,18 @@ export const api = {
     invoke<BootstrapSnapshot>("set_autostart_enabled", { enabled }),
   detectSlicerPath: () => invoke<string | null>("detect_slicer_path"),
   launchSlicerNow: () => invoke<void>("launch_slicer_now"),
-  testKobraHandshake: () => invoke<string>("test_kobra_handshake"),
-  setMqttTrace: (enabled: boolean) => invoke<void>("set_mqtt_trace", { enabled }),
-  getMqttTrace: () => invoke<string[]>("get_mqtt_trace"),
+  fetchCloudHistory: () => invoke<BootstrapSnapshot>("fetch_cloud_history"),
+  importCloudProject: (args: {
+    projectId: string;
+    assignment: PrintAssignment;
+    spoolId: string | null;
+  }) => invoke<BootstrapSnapshot>("import_cloud_project", args),
+  dismissCloudProject: (projectId: string) =>
+    invoke<BootstrapSnapshot>("dismiss_cloud_project", { projectId }),
+  setGroupHistorySince: (sinceTs: number) =>
+    invoke<BootstrapSnapshot>("set_group_history_since", { sinceTs }),
+  checkForUpdates: () => invoke<UpdateInfo>("check_for_updates"),
+  installAppUpdate: () => invoke<void>("install_app_update"),
 
   mockStartSamplePrint: (useHeavyGcode: boolean) =>
     invoke<BootstrapSnapshot>("mock_start_sample_print", { useHeavyGcode }),

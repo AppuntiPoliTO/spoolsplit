@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
 const DEFAULT_DIAMETER_MM: f64 = 1.75;
@@ -53,12 +53,51 @@ impl GcodeFilamentMap {
 }
 
 pub fn parse_gcode_file(path: &Path) -> Result<GcodeFilamentMap> {
-    let file = File::open(path)
+    let mut file = File::open(path)
         .with_context(|| format!("Impossibile aprire il file G-code: {}", path.display()))?;
     let filename = path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "unknown.gcode".to_string());
+
+    let mut magic = [0u8; 4];
+    let n = file.read(&mut magic).unwrap_or(0);
+    drop(file);
+
+    let is_3mf = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("3mf"))
+        .unwrap_or(false)
+        || (n == 4 && magic == [b'P', b'K', 0x03, 0x04]);
+
+    if is_3mf {
+        let zip_file = File::open(path)?;
+        let mut archive = zip::ZipArchive::new(zip_file)
+            .with_context(|| format!("Archivio .gcode.3mf non valido: {}", path.display()))?;
+        let mut target_idx: Option<usize> = None;
+        for i in 0..archive.len() {
+            if let Ok(entry) = archive.by_index(i) {
+                let name = entry.name().to_ascii_lowercase();
+                if name.starts_with("metadata/plate_") && name.ends_with(".gcode") {
+                    target_idx = Some(i);
+                    break;
+                }
+                if target_idx.is_none() && name.ends_with(".gcode") {
+                    target_idx = Some(i);
+                }
+            }
+        }
+        let idx = target_idx.ok_or_else(|| {
+            anyhow::anyhow!("Nessun file .gcode trovato dentro {}", path.display())
+        })?;
+        let entry = archive.by_index(idx)?;
+        let reader = BufReader::with_capacity(64 * 1024, entry);
+        return parse_gcode_reader(reader, filename);
+    }
+
+    let file = File::open(path)
+        .with_context(|| format!("Impossibile aprire il file G-code: {}", path.display()))?;
     let reader = BufReader::with_capacity(64 * 1024, file);
     parse_gcode_reader(reader, filename)
 }
@@ -116,9 +155,6 @@ pub fn parse_gcode_reader<R: BufRead>(mut reader: R, filename: String) -> Result
                         &mut current_e,
                         &mut net_mm_by_slot,
                     );
-                    if current_layer > 0 {
-                        raw_layers_mm.insert(current_layer, snapshot_positive(&net_mm_by_slot));
-                    }
                 }
             }
         }
@@ -471,5 +507,27 @@ G1 X20 Y20 E700.0
         assert_eq!(map.slot_totals.len(), 1);
         assert!((map.slot_totals[&2] - 24.5).abs() < 1e-4);
         assert!((map.grams_at_layer(1)[&2] - 7.35).abs() < 1e-3);
+    }
+
+    #[test]
+    fn parses_gcode_inside_3mf_zip_archive() {
+        use std::io::Write;
+        let tmp = std::env::temp_dir().join(format!("spoolsplit_test_{}.gcode.3mf", uuid::Uuid::new_v4()));
+        {
+            let f = File::create(&tmp).unwrap();
+            let mut zip = zip::ZipWriter::new(f);
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file("Metadata/plate_1.gcode", options).unwrap();
+            zip.write_all(
+                b"; total layer number: 2\n; filament used [g] = 10.0\nM83\nT0\n;LAYER_CHANGE\nG1 E250.0\n;LAYER_CHANGE\nG1 E750.0\n",
+            )
+            .unwrap();
+            zip.finish().unwrap();
+        }
+        let map = parse_gcode_file(&tmp).unwrap();
+        assert_eq!(map.total_layers, 2);
+        assert!((map.slot_totals[&0] - 10.0).abs() < 1e-4);
+        assert!((map.grams_at_layer(1)[&0] - 2.5).abs() < 1e-3);
+        let _ = std::fs::remove_file(tmp);
     }
 }
