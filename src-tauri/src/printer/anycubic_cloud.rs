@@ -11,7 +11,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{watch, RwLock};
+use tokio::sync::{watch, Mutex, RwLock};
 use tracing::warn;
 
 pub const ANYCUBIC_CLOUD_BASE_URL: &str = "https://cloud-universe.anycubic.com/p/p/workbench/api";
@@ -108,12 +108,36 @@ pub fn compute_xx_signature(timestamp_ms: &str, nonce: &str) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Normalizes user-pasted Anycubic tokens (`XX-Token` or `mo_access_token`), stripping
+/// surrounding quotes, prefixes like `Bearer ` / `XX-Token:`, and whitespace/newlines.
+pub fn sanitize_anycubic_token(raw: &str) -> String {
+    let mut s = raw.trim();
+    loop {
+        let stripped = s
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .or_else(|| s.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')));
+        match stripped {
+            Some(inner) => s = inner.trim(),
+            None => break,
+        }
+    }
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("bearer ") {
+        s = s[7..].trim();
+    } else if lower.starts_with("xx-token:") {
+        s = s[9..].trim();
+    }
+    s.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
 #[derive(Clone)]
 pub struct AnycubicCloudClient {
     http: Client,
     base_url: String,
     token_secret: Arc<RwLock<Option<AnycubicTokenSecret>>>,
     selected_printer_id: Arc<RwLock<Option<String>>>,
+    refresh_lock: Arc<Mutex<()>>,
     on_token_refreshed: Option<TokenRefreshCallback>,
 }
 
@@ -134,6 +158,7 @@ impl AnycubicCloudClient {
             base_url: ANYCUBIC_CLOUD_BASE_URL.to_string(),
             token_secret: Arc::new(RwLock::new(initial_secret)),
             selected_printer_id: Arc::new(RwLock::new(selected_printer_id)),
+            refresh_lock: Arc::new(Mutex::new(())),
             on_token_refreshed,
         })
     }
@@ -194,23 +219,31 @@ impl AnycubicCloudClient {
         let candidate = secret
             .xx_token
             .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(secret.raw_input_token.as_str())
-            .trim()
-            .to_string();
+            .map(sanitize_anycubic_token)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| sanitize_anycubic_token(secret.raw_input_token.as_str()));
         if candidate.is_empty() {
             return Err(anyhow!("Token Anycubic Cloud vuoto"));
         }
         Ok(candidate)
     }
 
-    async fn exchange_access_token(&self) -> Result<String> {
+    async fn exchange_access_token(&self, failed_token: &str) -> Result<String> {
+        let _refresh_guard = self.refresh_lock.lock().await;
+
+        // Singleflight: if another concurrent request already refreshed the token, reuse it immediately
+        if let Ok(current) = self.active_xx_token().await {
+            if !current.is_empty() && current != failed_token {
+                return Ok(current);
+            }
+        }
+
         let raw = {
             let guard = self.token_secret.read().await;
             let secret = guard
                 .as_ref()
                 .ok_or_else(|| anyhow!("Nessun token Anycubic configurato"))?;
-            secret.raw_input_token.trim().to_string()
+            sanitize_anycubic_token(&secret.raw_input_token)
         };
 
         let url = format!("{}/v3/public/loginWithAccessToken", self.base_url);
@@ -241,6 +274,7 @@ impl AnycubicCloudClient {
         let updated = {
             let mut guard = self.token_secret.write().await;
             if let Some(s) = guard.as_mut() {
+                s.raw_input_token = raw;
                 s.xx_token = Some(fresh_xx.clone());
                 Some(s.clone())
             } else {
@@ -264,7 +298,7 @@ impl AnycubicCloudClient {
             Err(err) => {
                 if let Some(auth_err) = err.downcast_ref::<ApiAuthError>() {
                     if auth_err.expired {
-                        let fresh = self.exchange_access_token().await.map_err(|refresh_err| {
+                        let fresh = self.exchange_access_token(&token).await.map_err(|refresh_err| {
                             anyhow::Error::new(ApiAuthError {
                                 expired: true,
                                 message: format!(
@@ -323,13 +357,16 @@ impl AnycubicCloudClient {
     pub async fn fetch_printers(&self) -> Result<(Vec<AnycubicPrinterSummary>, Value)> {
         let (raw_res, all_res) = tokio::join!(
             self.get_json_with_auto_refresh("/work/printer/getPrinters"),
-            self.get_json_with_auto_refresh("/v2/printer/all"),
+            tokio::time::timeout(
+                Duration::from_secs(4),
+                self.get_json_with_auto_refresh("/v2/printer/all"),
+            ),
         );
         let raw = raw_res?;
         let mut printers = parse_printers_list(&raw);
 
         // Enrich with /v2/printer/all when available to ensure ACE Pro slots are complete
-        if let Ok(all_raw) = all_res {
+        if let Ok(Ok(all_raw)) = all_res {
             let extra = parse_printers_list(&all_raw);
             for p in &mut printers {
                 if let Some(found) = extra.iter().find(|e| e.id == p.id) {
@@ -392,17 +429,26 @@ impl AnycubicCloudClient {
         let info_path = format!("/v2/printer/info?id={}", printer_id);
         let v2_path = format!("/v2/Printer/status?id={}", printer_id);
         let (statuses_res, info_res, v2_res) = tokio::join!(
-            self.get_json_with_auto_refresh("/work/printer/printersStatus"),
-            self.get_json_with_auto_refresh(&info_path),
-            self.get_json_with_auto_refresh(&v2_path),
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                self.get_json_with_auto_refresh("/work/printer/printersStatus"),
+            ),
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                self.get_json_with_auto_refresh(&info_path),
+            ),
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                self.get_json_with_auto_refresh(&v2_path),
+            ),
         );
 
-        if let Ok(statuses_raw) = statuses_res {
+        if let Ok(Ok(statuses_raw)) = statuses_res {
             apply_cloud_status_payload(&mut telemetry, &statuses_raw, Some(&printer_id));
             combined_dump["printersStatus"] = statuses_raw;
         }
 
-        if let Ok(info_raw) = info_res {
+        if let Ok(Ok(info_raw)) = info_res {
             apply_cloud_status_payload(&mut telemetry, &info_raw, Some(&printer_id));
             let info_slots = parse_ace_slots_from_record(info_raw.get("data").unwrap_or(&info_raw));
             if !info_slots.is_empty() {
@@ -412,7 +458,7 @@ impl AnycubicCloudClient {
             combined_dump["printerInfo"] = info_raw;
         }
 
-        if let Ok(v2_status) = v2_res {
+        if let Ok(Ok(v2_status)) = v2_res {
             apply_cloud_status_payload(&mut telemetry, &v2_status, Some(&printer_id));
             combined_dump["printerStatusV2"] = v2_status;
         }
@@ -630,10 +676,19 @@ pub fn parse_login_with_access_token(val: &Value) -> Result<String> {
         .get("token")
         .or_else(|| data.get("xx_token"))
         .or_else(|| data.get("XX-Token"))
+        .or_else(|| data.get("access_token"))
+        .or_else(|| val.get("token"))
+        .or_else(|| val.get("xx_token"))
         .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_string())
+        .map(sanitize_anycubic_token)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow!("Campo token assente nella risposta loginWithAccessToken"))?;
+        .ok_or_else(|| {
+            let keys = data
+                .as_object()
+                .map(|m| m.keys().cloned().collect::<Vec<_>>().join(", "))
+                .unwrap_or_default();
+            anyhow!("Campo token assente nella risposta loginWithAccessToken (keys: {keys})")
+        })?;
 
     Ok(token)
 }
@@ -1522,5 +1577,15 @@ mod tests {
         assert_eq!(list[0].materials[0].color_hex, "#FFEC3D");
         assert_eq!(list[1].state, PrinterState::Cancelled);
         assert!((list[1].used_grams - 0.44).abs() < 0.1);
+    }
+
+    #[test]
+    fn sanitizes_pasted_anycubic_tokens_consistently() {
+        assert_eq!(sanitize_anycubic_token("  \"Bearer abc.def\n\" "), "abc.def");
+        assert_eq!(sanitize_anycubic_token("'XX-Token: tok-123'"), "tok-123");
+        assert_eq!(
+            sanitize_anycubic_token("eyJhbGciOi\nJSUzI1NiJ9"),
+            "eyJhbGciOiJSUzI1NiJ9"
+        );
     }
 }

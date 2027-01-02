@@ -1315,10 +1315,10 @@ pub async fn save_anycubic_cloud_config(
         .unwrap_or_else(|| sess.email.clone());
 
     let trimmed_token = raw_token
-        .map(|t| t.trim().to_string())
+        .map(|t| crate::printer::anycubic_cloud::sanitize_anycubic_token(&t))
         .filter(|t| !t.is_empty());
 
-    let (enc_b64, nonce_b64) = if let Some(tok) = trimmed_token {
+    let effective_secret = if let Some(tok) = trimmed_token {
         let secret = AnycubicTokenSecret {
             raw_input_token: tok,
             xx_token: None,
@@ -1328,6 +1328,14 @@ pub async fn save_anycubic_cloud_config(
         if let Err(err) = CredentialStore::save_anycubic_token_secret(&secret) {
             error!("Salvataggio token Anycubic nel Credential Manager fallito: {err}");
         }
+        Some(secret)
+    } else if group.encrypted_anycubic_token.is_none() {
+        state.anycubic_token.read().await.clone()
+    } else {
+        None
+    };
+
+    let (enc_b64, nonce_b64) = if let Some(secret) = effective_secret {
         let aad = format!("{}:anycubic_token", group.id);
         let blob = cipher
             .encrypt_json(&secret, aad.as_bytes())
@@ -1398,11 +1406,11 @@ pub async fn test_anycubic_cloud_connection(
 ) -> Result<CloudDiagnosticReport, String> {
     let client = state.build_cloud_client().await.map_err(|e| e.to_string())?;
     let report = tokio::time::timeout(
-        std::time::Duration::from_secs(20),
+        std::time::Duration::from_secs(25),
         client.test_connection(),
     )
     .await
-    .map_err(|_| "Timeout connessione Anycubic Cloud (20s): controlla rete o token.".to_string())?;
+    .map_err(|_| "Timeout connessione Anycubic Cloud (25s): controlla rete o token.".to_string())?;
     if report.ok && !report.printers.is_empty() {
         *state.cloud_printers.write().await = report.printers.clone();
         if let Some(group) = state.active_group.read().await.clone() {

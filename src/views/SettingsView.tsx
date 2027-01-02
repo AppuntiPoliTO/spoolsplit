@@ -163,8 +163,8 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
       }
       const report = await withTimeout(
         api.testAnycubicCloudConnection(),
-        25000,
-        "Timeout connessione Anycubic Cloud (25s).",
+        30000,
+        "Timeout connessione Anycubic Cloud (30s).",
       );
       setDiagReport(report);
       setCloudNotice(report.summary);
@@ -631,20 +631,31 @@ export function SettingsView({ snapshot, onUpdated }: SettingsViewProps) {
           {snapshot.anycubic_token_configured && (
             <span
               className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-medium"
-              style={{ backgroundColor: "var(--ok-soft)", color: "var(--ok)" }}
+              style={{
+                backgroundColor: snapshot.anycubic_token_updated_at
+                  ? "var(--ok-soft)"
+                  : "var(--warn-soft)",
+                color: snapshot.anycubic_token_updated_at ? "var(--ok)" : "var(--warn)",
+              }}
             >
               <ShieldCheck className="w-3 h-3" />
-              Sincronizzato
+              {snapshot.anycubic_token_updated_at
+                ? "Sincronizzato col gruppo"
+                : "Solo locale — salva per condividere"}
             </span>
           )}
         </div>
 
-        {snapshot.anycubic_token_updated_at && (
-          <p className="text-[11px]" style={{ color: "var(--ink-2)" }}>
-            Token condiviso aggiornato il{" "}
-            {new Date(snapshot.anycubic_token_updated_at).toLocaleString("it-IT")}
-          </p>
-        )}
+        <p className="text-[11px]" style={{ color: "var(--ink-2)" }}>
+          Basta inserirlo da un solo PC del gruppo: viene cifrato E2EE e condiviso in automatico con l&apos;altro membro.
+          {snapshot.anycubic_token_updated_at && (
+            <span>
+              {" "}
+              (Ultimo agg.:{" "}
+              {new Date(snapshot.anycubic_token_updated_at).toLocaleString("it-IT")})
+            </span>
+          )}
+        </p>
 
         <label className="block space-y-1">
           <span style={{ color: "var(--ink-2)" }}>

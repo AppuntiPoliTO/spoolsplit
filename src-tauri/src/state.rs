@@ -469,25 +469,29 @@ impl AppState {
                     if let Err(err) = CredentialStore::save_anycubic_token_secret(&refreshed) {
                         error!("Salvataggio token Anycubic aggiornato fallito: {err}");
                     }
-                    let group_opt = st.active_group.read().await.clone();
-                    let cipher_opt = st.cipher.read().await.clone();
-                    if let (Some(group), Some(cipher)) = (group_opt, cipher_opt) {
-                        let aad = format!("{}:anycubic_token", group.id);
-                        if let Ok(blob) = cipher.encrypt_json(&refreshed, aad.as_bytes()) {
-                            let supa = st.supabase.read().await.clone();
-                            if let Ok(updated_group) = supa
-                                .upsert_group_anycubic_token(
-                                    group.id,
-                                    Some(&blob.ciphertext_b64),
-                                    Some(&blob.nonce_b64),
-                                    group.selected_printer_id.as_deref(),
-                                )
-                                .await
-                            {
-                                *st.active_group.write().await = Some(updated_group);
+                    let h_bg = h.clone();
+                    tokio::spawn(async move {
+                        let st_bg = h_bg.state::<AppState>();
+                        let group_opt = st_bg.active_group.read().await.clone();
+                        let cipher_opt = st_bg.cipher.read().await.clone();
+                        if let (Some(group), Some(cipher)) = (group_opt, cipher_opt) {
+                            let aad = format!("{}:anycubic_token", group.id);
+                            if let Ok(blob) = cipher.encrypt_json(&refreshed, aad.as_bytes()) {
+                                let supa = st_bg.supabase.read().await.clone();
+                                if let Ok(updated_group) = supa
+                                    .upsert_group_anycubic_token(
+                                        group.id,
+                                        Some(&blob.ciphertext_b64),
+                                        Some(&blob.nonce_b64),
+                                        group.selected_printer_id.as_deref(),
+                                    )
+                                    .await
+                                {
+                                    *st_bg.active_group.write().await = Some(updated_group);
+                                }
                             }
                         }
-                    }
+                    });
                 }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
             }) as TokenRefreshCallback
         });
@@ -579,7 +583,28 @@ impl AppState {
             if let Some(sess) = self.session.read().await.clone() {
                 let _ = self.offline_queue.save_cached_groups(sess.user_id, &groups);
             }
-            if let Some(updated_group) = groups.into_iter().find(|g| g.id == group_id) {
+            if let Some(mut updated_group) = groups.into_iter().find(|g| g.id == group_id) {
+                if updated_group.encrypted_anycubic_token.is_none() {
+                    if let (Some(local_secret), Some(cipher)) = (
+                        self.anycubic_token.read().await.clone(),
+                        self.cipher.read().await.clone(),
+                    ) {
+                        let aad = format!("{}:anycubic_token", updated_group.id);
+                        if let Ok(blob) = cipher.encrypt_json(&local_secret, aad.as_bytes()) {
+                            if let Ok(synced) = supa
+                                .upsert_group_anycubic_token(
+                                    updated_group.id,
+                                    Some(&blob.ciphertext_b64),
+                                    Some(&blob.nonce_b64),
+                                    updated_group.selected_printer_id.as_deref(),
+                                )
+                                .await
+                            {
+                                updated_group = synced;
+                            }
+                        }
+                    }
+                }
                 *self.active_group.write().await = Some(updated_group.clone());
                 self.try_decrypt_and_apply_group_token(&updated_group).await;
             }
@@ -655,8 +680,10 @@ impl AppState {
         if self.decrypt_group_token_without_restart(group).await {
             if let Some(app) = self.app_handle_slot.read().await.clone() {
                 if !self.settings.read().await.use_mock_printer {
-                    self.restart_printer_monitor(app).await;
+                    self.restart_printer_monitor(app.clone()).await;
                 }
+                let snap = self.snapshot().await;
+                let _ = app.emit("state:updated", &snap);
             }
         }
     }
@@ -1633,7 +1660,11 @@ impl AppState {
         let active_group = self.active_group.read().await.clone();
         let group_members = self.group_members.read().await.clone();
         let is_unlocked = self.cipher.read().await.is_some();
-        let anycubic_token_configured = self.anycubic_token.read().await.is_some();
+        let anycubic_token_configured = self.anycubic_token.read().await.is_some()
+            || active_group
+                .as_ref()
+                .and_then(|g| g.encrypted_anycubic_token.as_ref())
+                .is_some();
         let anycubic_token_updated_at = active_group
             .as_ref()
             .and_then(|g| g.anycubic_token_updated_at);
